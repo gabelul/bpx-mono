@@ -212,7 +212,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
 
     lines.push(padLine("", width));
     if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
-    lines.push(padLine(t.dim("enter models · a add · e edit · r refresh · t test · y clone · x delete · c overrides · esc close"), width));
+    lines.push(padLine(t.dim("enter models · a add · e edit · r refresh · t test · y clone · x delete · o on/off · c overrides · esc close"), width));
     return [
       boxTop(width, t),
       ...lines.map((line, lineIndex) => frameLine(line, width, t, lineIndex === selectedRowLine ? t.selectionBg : t.panelBg)),
@@ -328,6 +328,10 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     else if (data === "R") this.runBusy("Refreshing endpoints…", (signal) => this.options.operations.refresh(undefined, signal), (next) => { this.data = next; });
     else if (selected && data === "x") this.runBusy("Deleting endpoint…", async () => this.options.operations.deleteProfile(selected.id), (next) => { this.data = next; this.listSelected = clampIndex(this.listSelected, Object.keys(next.config.profiles).length); });
     else if (selected && data === "y") this.runBusy("Cloning endpoint…", async () => this.options.operations.cloneProfile(selected.id), (next) => { this.data = next; });
+    else if (selected && data === "o") this.runBusy("Toggling endpoint…", async () => this.options.operations.toggleProfileEnabled(selected.id), (next) => {
+      this.data = next;
+      this.notice = { type: "info", message: `Endpoint ${selected.id} ${next.config.profiles[selected.id]?.enabled ? "enabled" : "disabled (models hidden from the picker)"}.` };
+    });
     else if (data === "c") this.runBusy("Opening custom overrides…", async () => this.options.operations.editCustomOverrides(), (next) => { this.data = next; });
     else if (selected && data === "t") this.testSelectedProfile(selected.id);
   }

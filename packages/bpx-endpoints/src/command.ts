@@ -95,12 +95,12 @@ export function registerEndpointCommand(pi: ExtensionAPI): void {
     description: "Manage model endpoints, discovery, metadata sources, and generated Pi model config.",
     getArgumentCompletions: async (prefix: string) => {
       const parts = prefix.split(/\s+/);
-      if (["refresh", "test", "probe-reasoning"].includes(parts[0] ?? "") && prefix.includes(" ")) {
+      if (["refresh", "test", "probe-reasoning", "on", "off"].includes(parts[0] ?? "") && prefix.includes(" ")) {
         const profiles = (await loadManagedConfig(getConfigPaths())).value?.profiles ?? {};
         const profilePrefix = parts.at(-1) ?? "";
         return Object.keys(profiles).filter((profileId) => profileId.startsWith(profilePrefix)).map((profileId) => ({ value: profileId, label: profileId }));
       }
-      const commands = ["doctor", "list", "refresh", "test", "probe-reasoning", "export", "open", "add", "settings", "status"];
+      const commands = ["doctor", "list", "refresh", "test", "probe-reasoning", "on", "off", "export", "open", "add", "settings", "status"];
       return commands.filter((command) => command.startsWith(prefix.trim())).map((command) => ({ value: command, label: command }));
     },
     handler: async (args, ctx) => {
@@ -117,6 +117,7 @@ async function handleEndpointCommand(pi: ExtensionAPI, args: string, ctx: Extens
   if (command === "refresh") return refreshCommand(pi, ctx, rest[0]);
   if (command === "test") return testCommand(pi, ctx, rest);
   if (command === "probe-reasoning") return probeReasoningCommand(pi, ctx, rest[0]);
+  if (command === "on" || command === "off") return toggleProfileEnabledCommand(pi, ctx, command === "on", rest[0]);
   if (command === "export") return exportEffective(ctx, rest[0]);
   if (command === "open") return openConfigDirectory(ctx);
   if (command === "add") return openEndpointManager(pi, ctx, "add");
@@ -216,6 +217,11 @@ function endpointManagerOperations(pi: ExtensionAPI, ctx: ExtensionCommandContex
     },
     probeReasoning: async (profileId, modelId, signal) => {
       await probeReasoningAndRegenerate(pi, ctx, profileId, modelId, signal);
+      return requiredEndpointManagerData(await loadEndpointManagerData(ctx));
+    },
+    toggleProfileEnabled: async (profileId) => {
+      const current = (await loadManagedConfig(getConfigPaths())).value?.profiles[profileId];
+      await setProfileEnabled(pi, ctx, profileId, !(current?.enabled ?? true));
       return requiredEndpointManagerData(await loadEndpointManagerData(ctx));
     },
   };
@@ -774,6 +780,46 @@ async function regenerateAndApply(pi: ExtensionAPI, ctx: ExtensionCommandContext
   await writeGeneratedConfig(paths, generated.config);
   await registerEffectiveProviders(pi, generated.config, ctx, previousGenerated.value);
   return generated;
+}
+
+/**
+ * Enable or disable a profile and apply the change to the running session
+ * without re-running discovery: the generated config is rebuilt from the
+ * existing cache, so disabled providers unregister and enabled ones come
+ * back with their previously discovered models.
+ */
+async function setProfileEnabled(pi: ExtensionAPI, ctx: ExtensionCommandContext, profileId: string, enable: boolean): Promise<{ changed: boolean; modelCount: number }> {
+  const paths = getConfigPaths();
+  const loaded = await loadManagedConfig(paths);
+  if (!loaded.value) throw new Error(loaded.missing ? "No bpx-endpoints.json found. Run /endpoints to add an endpoint." : loaded.error ?? "Invalid bpx-endpoints.json");
+  const config = loaded.value;
+  const profile = config.profiles[profileId];
+  if (!profile) throw new Error(`Profile ${profileId} not found`);
+  if (profile.enabled === enable) return { changed: false, modelCount: 0 };
+  if (!enable && isProfileInUse(ctx.model, profileId)) throw new Error(`Cannot disable ${profileId}: the current session is using this endpoint. Switch model first.`);
+  profile.enabled = enable;
+  await writeManagedConfig(paths, config);
+  const generated = await regenerateAndApply(pi, ctx, config);
+  for (const issue of generated.issues) ctx.ui.notify(issue.message, notifyTypeForIssue(issue));
+  const cache = (await loadCache(paths)).value;
+  const modelCount = cache?.profiles[profileId] ? Object.keys(cache.profiles[profileId]!.models).length : 0;
+  return { changed: true, modelCount };
+}
+
+async function toggleProfileEnabledCommand(pi: ExtensionAPI, ctx: ExtensionCommandContext, enable: boolean, profileId?: string): Promise<void> {
+  if (!profileId) return ctx.ui.notify("Usage: /endpoints on|off <profile-id>  (ids: /endpoints list)", "warning");
+  try {
+    const result = await setProfileEnabled(pi, ctx, profileId, enable);
+    if (!result.changed) return ctx.ui.notify(`Endpoint ${profileId} is already ${enable ? "enabled" : "disabled"}.`, "info");
+    ctx.ui.notify(
+      enable
+        ? `Endpoint ${profileId} enabled — ${result.modelCount} model(s) back in the picker.`
+        : `Endpoint ${profileId} disabled — models removed from the picker.`,
+      "info",
+    );
+  } catch (error) {
+    ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+  }
 }
 
 async function notifyDoctor(ctx: ExtensionCommandContext): Promise<void> {

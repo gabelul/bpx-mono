@@ -37,7 +37,7 @@ pi install npm:@booplex/bpx-endpoints
 2. Fill in the form: an id, the base URL (`http://localhost:11434/v1` for a local Ollama, say), the API protocol, and the key — or Authentication None for open local endpoints.
 3. Choose how models are discovered: the endpoint's own `/models` list (default) or manual ids. Press `ctrl+t` to test the connection, `ctrl+s` to save.
 
-That's it. The models register into your running pi session immediately — no restart, no hand-written JSON. From the manager you can refresh (`r`), edit, clone (`y`), delete (`x`), and drill into per-model settings.
+That's it. The models register into your running pi session immediately — no restart, no hand-written JSON. From the manager you can refresh (`r`), edit, clone (`y`), delete (`x`), toggle on/off (`o`, or `/endpoints on|off <id>`), and drill into per-model settings.
 
 ## Commands
 
@@ -52,6 +52,8 @@ That's it. The models register into your running pi session immediately — no r
 /endpoints test <id> [model]   Send a test message (streams, reports latency)
 /endpoints test --all          Batch-test all enabled endpoints (one confirm)
 /endpoints probe-reasoning [id]  Probe accepted reasoning_effort values
+/endpoints on <id>         Enable an endpoint — models return to the picker
+/endpoints off <id>        Disable an endpoint — models leave the picker
 /endpoints doctor          Diagnose config / cache / generated / custom state
 /endpoints export [path]   Write masked effective generated + custom config
 /endpoints open            Show the config file + state directory paths

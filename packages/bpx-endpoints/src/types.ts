@@ -129,6 +129,7 @@ export interface EndpointManagerOperations {
   editCustomOverrides(): Promise<EndpointManagerData>;
   sendTestMessage(profileId: string, modelId: string, signal: AbortSignal): Promise<TestMessageResult | undefined>;
   probeReasoning(profileId: string, modelId: string | undefined, signal: AbortSignal): Promise<EndpointManagerData>;
+  toggleProfileEnabled(profileId: string): Promise<EndpointManagerData>;
 }
 
 export interface ManagedConfig {
