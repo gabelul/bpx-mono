@@ -22,7 +22,8 @@ import { loadJsonConfig, saveJsonConfig, validateConfig } from "@juicesharp/rpiv
 import { type Static, type TObject, Type } from "typebox";
 import { Value } from "typebox/value";
 import { normalizeQueueConfig } from "./queue-config.js";
-import type { EndpointProfile, ManagedConfig } from "./types.js";
+import { normalizeRequestLimitsConfig } from "./request-limits.js";
+import type { EndpointProfile, ManagedConfig, RequestLimitsConfig } from "./types.js";
 
 // ---------------------------------------------------------------------------
 // Primitives
@@ -102,6 +103,22 @@ const EndpointProfileSchema = Type.Object(
 		parameterSourceSelections: Type.Optional(Type.Record(Type.String(), Type.String(), { additionalProperties: true })),
 		modelOverrides: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { additionalProperties: true })),
 		reasoningEfforts: Type.Optional(Type.Array(Type.String())),
+		requestLimits: Type.Optional(
+			Type.Object(
+				{
+					enabled: Type.Optional(Type.Boolean()),
+					maxBodyBytes: Type.Optional(Type.Integer({ minimum: 1 })),
+					maxBodyMiB: Type.Optional(Type.Number()),
+					warningPercent: Type.Optional(Type.Number()),
+					autoCompactPercent: Type.Optional(Type.Number()),
+					targetPercent: Type.Optional(Type.Number()),
+					autoCompact: Type.Optional(Type.Boolean()),
+					maxCompactionAttempts: Type.Optional(Type.Integer({ minimum: 0 })),
+					showNotifications: Type.Optional(Type.Boolean()),
+				},
+				{ additionalProperties: true },
+			),
+		),
 		queue: Type.Optional(QueueSchema),
 		fallback: Type.Optional(FallbackSchema),
 	},
@@ -171,6 +188,7 @@ export function normalizeProfile(input: {
 	parameterSourceSelections?: Record<string, string>;
 	modelOverrides?: EndpointProfile["modelOverrides"];
 	reasoningEfforts?: string[];
+	requestLimits?: RequestLimitsConfig;
 	queue?: unknown;
 	fallback?: unknown;
 }): EndpointProfile {
@@ -197,6 +215,7 @@ export function normalizeProfile(input: {
 		parameterSourceSelections: input.parameterSourceSelections,
 		modelOverrides: input.modelOverrides,
 		reasoningEfforts: input.reasoningEfforts && input.reasoningEfforts.length > 0 ? normalizeModelIds(input.reasoningEfforts) : undefined,
+		...(input.requestLimits !== undefined ? { requestLimits: normalizeRequestLimitsConfig(input.requestLimits, input.id) } : {}),
 		...(input.queue !== undefined ? { queue: normalizeQueueConfig(input.queue, input.id) } : {}),
 		...(input.fallback !== undefined ? { fallback: normalizeFallbackConfig(input.fallback, input.id) } : {}),
 	};
@@ -244,6 +263,7 @@ export function parseManagedConfig(value: unknown): ManagedConfig {
 			parameterSourceSelections: raw.parameterSourceSelections,
 			modelOverrides: raw.modelOverrides as EndpointProfile["modelOverrides"],
 			reasoningEfforts: raw.reasoningEfforts,
+			requestLimits: raw.requestLimits as RequestLimitsConfig | undefined,
 			queue: raw.queue,
 			fallback: raw.fallback,
 		});

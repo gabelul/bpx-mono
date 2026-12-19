@@ -52,6 +52,8 @@ export interface RouteRegistration {
 	upstreamBaseUrl: string;
 	/** Shared concurrency budget key; defaults to the profile id. Never an API key. */
 	concurrencyGroup?: string;
+	/** Hard request-body cap in bytes enforced before queue admission; undefined uses the daemon default. */
+	maxRequestBodyBytes?: number;
 	policy: SchedulerQueuePolicy;
 }
 

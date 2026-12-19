@@ -54,6 +54,11 @@ That's it. The models register into your running pi session immediately — no r
 /endpoints probe-reasoning [id]  Probe accepted reasoning_effort values
 /endpoints on <id>         Enable an endpoint — models return to the picker
 /endpoints off <id>        Disable an endpoint — models leave the picker
+
+/endpoints limits [id]     Show request-body limits, live byte stats and payload breakdown
+/endpoints limits <id> maxBodyMiB=8 autoCompactPercent=85 targetPercent=55
+                           Set/update a profile's requestLimits and apply immediately
+/endpoints compact [id]    Compact the active profile's session with byte-aware compaction
 /endpoints doctor          Diagnose config / cache / generated / custom + queue state
 /endpoints export [path]   Write masked effective generated + custom config
 /endpoints open            Show the config file + state directory paths
@@ -113,7 +118,7 @@ Provider registration is where the queue gets wired in. The managed config, `mod
 
 Older pi-ai builds (0.80.x) ignore a custom `fetch` option and call `globalThis.fetch` directly; the hook runs those streams inside an `AsyncLocalStorage` scope that redirects only calls made by that queued provider stream, so the same implementation works on pi 0.80+ and current pi releases. Loopback proxy traffic itself uses `node:http`, not undici, so Pi's default 5-minute HTTP idle timeout can't kill a request that is legitimately waiting in the local queue. The adapter timeout passed into the provider is extended by `queueTimeoutMs` for the same reason; local waiting is governed by the queue timeout.
 
-A slot is acquired before the request body is read and released only when the upstream response finishes completely — headers, body and the end of an SSE stream. A client abort or disconnect (including a killed Pi process) closes the proxy connection, which aborts the upstream request and frees the slot; a queued request canceled before dispatch never reaches the provider. Streaming is piped with backpressure, never buffered whole. Only requests that hold an active slot buffer their body (so a 429 can be replayed); waiting requests stay paused in the client socket. The default active-body cap is 128 MB per request; override with `BPX_SCHEDULER_MAX_BODY_BYTES` for larger multimodal bodies.
+A slot is acquired before the request body is read and released only when the upstream response finishes completely — headers, body and the end of an SSE stream. A client abort or disconnect (including a killed Pi process) closes the proxy connection, which aborts the upstream request and frees the slot; a queued request canceled before dispatch never reaches the provider. Streaming is piped with backpressure, never buffered whole. Only requests that hold an active slot buffer their body (so a 429 can be replayed); waiting requests stay paused in the client socket. Exception: a profile with a `requestLimits` byte cap pre-reads and checks the body before queue admission so an oversized request is rejected with `413 payload_too_large` without holding a slot or waiting in line. The default active-body cap is 128 MB per request; override with `BPX_SCHEDULER_MAX_BODY_BYTES` for larger multimodal bodies.
 
 ### Concurrency groups
 
@@ -368,7 +373,39 @@ Example: give every model on a profile the same request-body budget and image re
 }
 ```
 
-Pi applies `inputLimits.images.resize` when encoding new images. Pi does not enforce `maxRequestBytes` itself; a Pi `before_provider_request` extension can read the generated card and trim oldest inline images when the serialized payload exceeds it. Pin capabilities such as `input: ["text"]` or `["text", "image"]` with an exact model ID override when the catalog guess needs correcting.
+Pi applies `inputLimits.images.resize` when encoding new images and bpx-endpoints enforces `inputLimits.maxRequestBytes` on the serialized provider payload before it is sent. Pin capabilities such as `input: ["text"]` or `["text", "image"]` with an exact model ID override when the catalog guess needs correcting.
+
+## Request body limits and proactive compaction
+
+Providers can enforce an undocumented request-body cap that is independent of the advertised context window. Baudwell's `/v1` endpoint, for example, returns HTTP 400 `Request body exceeds the 8 MiB limit.` while advertising a 1M-token context — a long session of base64 screenshots blows past the byte cap even though token-based compaction never sees a problem.
+
+`requestLimits` makes the byte budget explicit and handles it at two layers:
+
+```json
+{
+  "profiles": {
+    "baudwll-1": {
+      "requestLimits": {
+        "enabled": true,
+        "maxBodyMiB": 8,
+        "warningPercent": 75,
+        "autoCompactPercent": 85,
+        "targetPercent": 55,
+        "autoCompact": true,
+        "maxCompactionAttempts": 2,
+        "showNotifications": true
+      }
+    }
+  }
+}
+```
+
+- **Exact guard** — `maxBodyMiB` is binary (8 MiB = 8,388,608 bytes). The effective cap is the lower of the profile cap and the model card's `inputLimits.maxRequestBytes`, so existing wildcard overrides keep working. Every request whose final provider payload exceeds the cap is rejected locally with an overflow-classified `413` error; nothing oversized reaches the upstream. Queued profiles also get a pre-admission daemon check with `413 payload_too_large`. A model with `inputLimits.maxRequestBytes` but no `requestLimits` block still gets the exact guard; an explicit `enabled: false` turns all request-limit handling off for that profile.
+- **Proactive compaction** — on each completed turn, the next request's bytes are estimated from the last exact payload plus the provider-neutral message delta. At `warningPercent` a notification fires once per episode. At `autoCompactPercent` bpx-endpoints plans a byte-aware compaction, summarizes old messages in bounded chunks (so the summarization request itself stays under the cap), and installs a compaction checkpoint at the `turn_end` boundary on Pi 1.10+ (or via `session_before_compact` on older builds and on overflow recovery). The target is `targetPercent` of the cap; if the newest tool output or image alone cannot fit the target, automatic compaction is skipped with a clear notice instead of silently dropping what the user is working on. `maxCompactionAttempts` bounds retries when a compacted request is still over the threshold.
+- **Recovery** — if an upstream `413` / body-size `400` still reaches Pi, its overflow recovery path calls the same byte-aware planner through `session_before_compact`. Summarization calls use the profile's provider/queue and are themselves guarded, so a compaction request cannot hold a queue slot while waiting on itself or bypass the cap.
+- **Diagnostics** — `/endpoints limits` prints the effective cap/source, thresholds, live request/blocked/compaction counters, last payload category breakdown (images, tool results, messages, system, tools), and the last compaction result. `/endpoints limits <id> key=value...` edits a profile (`enabled`, `maxBodyMiB`, `maxBodyBytes`, `warningPercent`, `autoCompactPercent`, `targetPercent`, `autoCompact`, `maxCompactionAttempts`, `showNotifications`), applies it immediately, and persists it. `/endpoints compact` triggers manual compaction using the same byte-aware planner.
+
+Proactive `turn_end` boundary compaction needs Pi 1.10+ (where boundary drafts exist); older Pi builds still load the extension and use the exact guard plus byte-aware `session_before_compact` on manual/overflow compaction. A compacted request that is still over the cap after `maxCompactionAttempts` stops with a notice suggesting `/compact` — text and tool schemas alone can exceed a cap even with an empty conversation.
 
 ## Reasoning efforts
 
@@ -422,6 +459,8 @@ On first run, existing state migrates automatically (from `bpx-endpoints/config.
 | Scheduler daemon down | The next queued request starts/replaces it and re-registers routes; doctor reports stale state |
 | Queue full / queue timeout | Local `429 queue_full` / `504 queue_timeout` JSON error; nothing forwarded upstream |
 | Provider busy 429 | Bounded requeue + cooldown honoring `Retry-After` in proxy mode or `retry after` text in lease mode; permanent quota/billing 429 passed through unchanged |
+| Request body over `requestLimits` cap | Local overflow-classified `413` before send (or daemon `413 payload_too_large` pre-admission); proactive compaction runs before the next request, overflow recovery uses the same byte-aware plan |
+| Automatic compaction cannot fit the newest turn | Skipped with a notification; recent tool output/image is preserved rather than silently stripped |
 
 ## Development
 

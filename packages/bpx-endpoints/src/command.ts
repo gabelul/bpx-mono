@@ -33,6 +33,8 @@ import { maskEffectiveConfig, maskSecret } from "./redact.js";
 import { runEndpointsSettings, showEndpointsStatus } from "./settings.js";
 import { runQueueCommand, queueSubcommands } from "./queue-commands.js";
 import { attachQueueToProvider, clearQueueRuntimeForProvider, createDirectStreamSimple, createQueuedFetchForProfile, createQueuedStreamSimpleForProfile, getQueueRegistrationDiagnostics, getQueueRuntimeForProvider } from "./queue-runtime.js";
+import { configureRequestLimitRuntime, getRequestLimitStats, resolveProfileIdForProvider, wrapStreamSimpleWithRequestLimits } from "./request-limits-runtime.js";
+import { MIB, formatBytes, normalizeRequestLimitsConfig, resolveRequestLimits } from "./request-limits.js";
 import { createFallbackStreamSimple, type FallbackTargetStream } from "./fallback.js";
 import { derivedProviderId, expandQueuedProviderRegistrations, type PhysicalProviderRegistration } from "./provider-registrations.js";
 import { queueTransportMode, resolveEndpointQueueConfig } from "./queue-config.js";
@@ -203,6 +205,20 @@ async function applyFallbacksToPrepared(input: {
   return issues;
 }
 
+
+/** Whether a provider config/profile needs the request-body guard wrapper. */
+function providerHasRequestLimit(
+  profile: EndpointProfile | undefined,
+  config: ProviderConfig & { streamSimple?: unknown },
+): boolean {
+  if (profile?.requestLimits !== undefined && profile.requestLimits.enabled !== false) return true;
+  if (profile?.requestLimits !== undefined && profile.requestLimits.enabled === false) return false;
+  return (config.models ?? []).some((model) => {
+    const limit = (model as { inputLimits?: { maxRequestBytes?: number } }).inputLimits?.maxRequestBytes;
+    return typeof limit === "number" && Number.isFinite(limit) && limit > 0;
+  });
+}
+
 async function applyProviderRegistrations(input: {
   pi: ExtensionAPI;
   effective: ModelsConfig;
@@ -210,6 +226,7 @@ async function applyProviderRegistrations(input: {
   idleTimeoutMs: number;
   schedulerPaths: ReturnType<typeof getSchedulerPaths>;
 }): Promise<{ issues: DoctorIssue[]; registeredIds: Set<string> }> {
+  configureRequestLimitRuntime(input.managed);
   const expanded = expandQueuedProviderRegistrations(input.effective, input.managed);
   const issues: DoctorIssue[] = [...expanded.issues];
   const groups = new Map<string, PhysicalProviderRegistration[]>();
@@ -252,6 +269,27 @@ async function applyProviderRegistrations(input: {
   }
   issues.push(...(await applyFallbacksToPrepared({ prepared, effective: input.effective, managed: input.managed })));
 
+  // Wrap providers that actually have a request cap (profile requestLimits or
+  // per-model inputLimits.maxRequestBytes). Unrelated profiles keep Pi's
+  // default retry/transport behavior untouched.
+  for (const entry of prepared) {
+    const logicalProfile = input.managed?.profiles[entry.registration.logicalProfileId];
+    if (!providerHasRequestLimit(logicalProfile, entry.config)) continue;
+    const original =
+      typeof entry.config.streamSimple === "function"
+        ? entry.config.streamSimple
+        : createDirectStreamSimple(entry.config.api ?? entry.registration.api, { preserveRetries: true });
+    if (original) {
+      entry.config = {
+        ...entry.config,
+        streamSimple: wrapStreamSimpleWithRequestLimits(
+          original as unknown as Parameters<typeof wrapStreamSimpleWithRequestLimits>[0],
+          entry.registration.providerId,
+        ) as unknown as typeof entry.config.streamSimple,
+      };
+    }
+  }
+
   const registeredIds = new Set<string>();
   for (const entry of prepared) {
     input.pi.registerProvider(entry.registration.providerId, entry.config);
@@ -264,6 +302,7 @@ async function applyProviderRegistrations(input: {
   }
   registeredProviderState.ids = registeredIds;
   registeredProviderState.byProfile = byProfile;
+  configureRequestLimitRuntime(input.managed, byProfile);
   return { issues, registeredIds };
 }
 
@@ -282,6 +321,7 @@ export async function registerGeneratedProviders(pi: ExtensionAPI): Promise<Load
     }
     registeredProviderState.ids = new Set();
     registeredProviderState.byProfile = new Map();
+    configureRequestLimitRuntime(undefined);
     return {
       ...state,
       staleProfileReminderCount: 0,
@@ -328,12 +368,22 @@ export function registerEndpointCommand(pi: ExtensionAPI): void {
         const subPrefix = parts[1] ?? "";
         return queueSubcommands().filter((command) => command.startsWith(subPrefix)).map((command) => ({ value: `queue ${command}`, label: command }));
       }
-      if (["refresh", "test", "probe-reasoning", "on", "off"].includes(parts[0] ?? "") && prefix.includes(" ")) {
+      if (["refresh", "test", "probe-reasoning", "on", "off", "compact"].includes(parts[0] ?? "") && prefix.includes(" ")) {
         const profiles = (await loadManagedConfig(getConfigPaths())).value?.profiles ?? {};
         const profilePrefix = parts.at(-1) ?? "";
         return Object.keys(profiles).filter((profileId) => profileId.startsWith(profilePrefix)).map((profileId) => ({ value: profileId, label: profileId }));
       }
-      const commands = ["doctor", "list", "refresh", "test", "probe-reasoning", "on", "off", "export", "open", "add", "settings", "status", "queue"];
+      if (parts[0] === "limits" && prefix.includes(" ")) {
+        const profiles = (await loadManagedConfig(getConfigPaths())).value?.profiles ?? {};
+        if (parts.length === 2) {
+          const profilePrefix = parts[1] ?? "";
+          return Object.keys(profiles).filter((profileId) => profileId.startsWith(profilePrefix)).map((profileId) => ({ value: `limits ${profileId}`, label: profileId }));
+        }
+        const keyPrefix = parts.at(-1) ?? "";
+        const keys = ["enabled=", "maxBodyMiB=", "maxBodyBytes=", "warningPercent=", "autoCompactPercent=", "targetPercent=", "autoCompact=", "maxCompactionAttempts=", "showNotifications="];
+        return keys.filter((key) => key.startsWith(keyPrefix)).map((key) => ({ value: key, label: key }));
+      }
+      const commands = ["doctor", "list", "refresh", "test", "probe-reasoning", "on", "off", "export", "open", "add", "settings", "status", "queue", "limits", "compact"];
       return commands.filter((command) => command.startsWith(prefix.trim())).map((command) => ({ value: command, label: command }));
     },
     handler: async (args, ctx) => {
@@ -357,6 +407,8 @@ async function handleEndpointCommand(pi: ExtensionAPI, args: string, ctx: Extens
   if (command === "settings") return runEndpointsSettings(ctx);
   if (command === "status") return showEndpointsStatus(ctx);
   if (command === "queue") return handleQueueCommand(pi, ctx, rest);
+  if (command === "limits") return runRequestLimitsCommand(pi, ctx, rest);
+  if (command === "compact") return runRequestCompactCommand(ctx, rest);
   ctx.ui.notify(`Unknown /endpoints command: ${command}`, "error");
 }
 
@@ -1151,6 +1203,175 @@ async function toggleProfileEnabledCommand(pi: ExtensionAPI, ctx: ExtensionComma
   } catch (error) {
     ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
   }
+}
+
+const REQUEST_LIMIT_ASSIGNMENT_KEYS = new Set([
+  "enabled",
+  "maxBodyMiB",
+  "maxBodyBytes",
+  "warningPercent",
+  "autoCompactPercent",
+  "targetPercent",
+  "autoCompact",
+  "maxCompactionAttempts",
+  "showNotifications",
+]);
+
+function formatLimitConfig(profile: EndpointProfile, modelMaxRequestBytes?: number): string[] {
+  const resolved = resolveRequestLimits(profile, modelMaxRequestBytes);
+  if (!resolved.enabled || resolved.maxBodyBytes === undefined) {
+    const configured = profile.requestLimits !== undefined;
+    return [
+      `${profile.id}: ${configured ? "disabled" : "no requestLimits configured"}`,
+      ...(configured ? ["  Run /endpoints limits " + profile.id + " maxBodyMiB=8 to enable a cap."] : []),
+    ];
+  }
+  const lines = [
+    `${profile.id}: cap ${formatBytes(resolved.maxBodyBytes)} (${resolved.maxBodyBytes} bytes, source ${resolved.capSource ?? "profile"})`,
+    `  thresholds: warning ${resolved.warningPercent}% · auto-compact ${resolved.autoCompactPercent}% · target ${resolved.targetPercent}%`,
+    `  autoCompact ${resolved.autoCompact ? "on" : "off"} · maxAttempts ${resolved.maxCompactionAttempts} · notifications ${resolved.showNotifications ? "on" : "off"}`,
+  ];
+  const stats = getRequestLimitStats(profile.id);
+  if (stats) {
+    lines.push(
+      `  stats: requests ${stats.requests} · last ${stats.lastBytes !== undefined ? formatBytes(stats.lastBytes) : "n/a"} · max ${formatBytes(stats.maxObservedBytes)}`,
+      `  warnings ${stats.warnings} · compactions ${stats.compactions} · blocked ${stats.blocked} · attempts ${stats.attempts}`,
+    );
+    if (stats.lastCompaction) {
+      lines.push(
+        `  last compaction: ${formatBytes(stats.lastCompaction.beforeBytes)} -> ${formatBytes(stats.lastCompaction.afterBytes)} (${new Date(stats.lastCompaction.at).toISOString()})`,
+      );
+    }
+    const categories = stats.lastCategories;
+    if (categories) {
+      lines.push(
+        `  last payload: total ${formatBytes(categories.total)} · images ${formatBytes(categories.images)} · tool results ${formatBytes(categories.toolResults)} · messages ${formatBytes(categories.messages)} · system ${formatBytes(categories.system)} · tools ${formatBytes(categories.tools)}`,
+      );
+    }
+  } else {
+    lines.push("  stats: no requests measured in this process yet");
+  }
+  return lines;
+}
+
+function activeModelLimitForProfile(ctx: ExtensionCommandContext, profileId: string, generated: ModelsConfig | undefined): number | undefined {
+  if (ctx.model && resolveProfileIdForProvider(ctx.model.provider, ctx.model.id) === profileId) {
+    const limit = (ctx.model as { inputLimits?: { maxRequestBytes?: number } }).inputLimits?.maxRequestBytes;
+    if (typeof limit === "number" && Number.isFinite(limit) && limit > 0) return limit;
+  }
+  const provider = generated?.providers?.[profileId];
+  const limits = (provider?.models ?? [])
+    .map((model) => model.inputLimits?.maxRequestBytes)
+    .filter((limit): limit is number => typeof limit === "number" && Number.isFinite(limit) && limit > 0);
+  return limits.length > 0 ? Math.min(...limits) : undefined;
+}
+
+async function runRequestLimitsCommand(pi: ExtensionAPI, ctx: ExtensionCommandContext, rest: string[]): Promise<void> {
+  const paths = getConfigPaths();
+  const loaded = await loadManagedConfig(paths);
+  if (!loaded.value) {
+    ctx.ui.notify(loaded.missing ? "No bpx-endpoints.json found. Run /endpoints to add an endpoint." : loaded.error ?? "Invalid bpx-endpoints.json", loaded.missing ? "warning" : "error");
+    return;
+  }
+  const config = loaded.value;
+  const generated = (await loadModelsConfig(paths.generated)).value;
+  const profileId = rest[0];
+  if (!profileId) {
+    if (Object.keys(config.profiles).length === 0) {
+      ctx.ui.notify("No Endpoints configured. Run /endpoints add first.", "warning");
+      return;
+    }
+    const lines: string[] = [];
+    for (const profile of Object.values(config.profiles)) {
+      lines.push(...formatLimitConfig(profile, activeModelLimitForProfile(ctx, profile.id, generated)), "");
+    }
+    ctx.ui.notify(lines.join("\n").trimEnd(), "info");
+    return;
+  }
+  const profile = config.profiles[profileId];
+  if (!profile) {
+    ctx.ui.notify(`Profile ${profileId} not found. Run /endpoints list for ids.`, "error");
+    return;
+  }
+  const assignments = rest.slice(1);
+  if (assignments.length === 0) {
+    ctx.ui.notify(formatLimitConfig(profile, activeModelLimitForProfile(ctx, profile.id, generated)).join("\n"), "info");
+    return;
+  }
+  const raw: Record<string, unknown> = { ...(profile.requestLimits ?? {}) };
+  try {
+    for (const assignment of assignments) {
+      const eq = assignment.indexOf("=");
+      if (eq <= 0) throw new Error(`Expected key=value, got ${assignment}`);
+      const key = assignment.slice(0, eq);
+      const value = assignment.slice(eq + 1);
+      if (!REQUEST_LIMIT_ASSIGNMENT_KEYS.has(key)) {
+        throw new Error(`Unknown requestLimits key ${key}`);
+      }
+      if (key === "maxBodyBytes" || key === "maxBodyMiB") {
+        if (value === "none" || value === "off" || value === "") {
+          delete raw.maxBodyBytes;
+          delete raw.maxBodyMiB;
+          continue;
+        }
+      }
+      if (key === "enabled" || key === "autoCompact" || key === "showNotifications") {
+        if (value !== "true" && value !== "false") throw new Error(`${key} must be true or false`);
+        raw[key] = value === "true";
+        continue;
+      }
+      if (key === "maxCompactionAttempts" || key === "maxBodyBytes" || key === "warningPercent" || key === "autoCompactPercent" || key === "targetPercent") {
+        const number = Number(value);
+        if (!Number.isFinite(number)) throw new Error(`${key} must be a number`);
+        raw[key] = number;
+        if (key === "maxBodyBytes") delete raw.maxBodyMiB;
+        continue;
+      }
+      if (key === "maxBodyMiB") {
+        const number = Number(value);
+        if (!Number.isFinite(number) || number <= 0) throw new Error("maxBodyMiB must be a positive number");
+        raw.maxBodyMiB = number;
+        delete raw.maxBodyBytes;
+        continue;
+      }
+    }
+    const normalized = normalizeRequestLimitsConfig(raw, profile.id);
+    if (normalized === undefined) delete profile.requestLimits;
+    else profile.requestLimits = normalized;
+  } catch (error) {
+    ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+    return;
+  }
+  await writeManagedConfig(paths, config);
+  const regenerated = await regenerateAndApply(pi, ctx, config);
+  for (const issue of regenerated.issues) ctx.ui.notify(issue.message, notifyTypeForIssue(issue));
+  const updated = regenerated.config.providers[profile.id];
+  ctx.ui.notify(`Saved requestLimits for ${profile.id}.\n${formatLimitConfig(profile, activeModelLimitForProfile(ctx, profile.id, regenerated.config)).join("\n")}`, "info");
+}
+
+function runRequestCompactCommand(ctx: ExtensionCommandContext, rest: string[]): void {
+  const targetProfile = rest[0];
+  const activeProfile = ctx.model ? resolveProfileIdForProvider(ctx.model.provider, ctx.model.id) : undefined;
+  if (!ctx.model) {
+    ctx.ui.notify("No active model selected; cannot compact.", "error");
+    return;
+  }
+  if (targetProfile && targetProfile !== activeProfile) {
+    ctx.ui.notify(`Current model belongs to ${activeProfile ?? "another provider"}, not ${targetProfile}. Switch model first.`, "warning");
+    return;
+  }
+  ctx.compact({
+    onComplete: (result) => {
+      const before = result.tokensBefore;
+      const after = result.estimatedTokensAfter;
+      ctx.ui.notify(
+        `Compacted ${activeProfile ?? ctx.model?.provider}/${ctx.model?.id}: ${before} -> ${after ?? "?"} tokens.`,
+        "info",
+      );
+    },
+    onError: (error) => ctx.ui.notify(`Compaction failed: ${error.message}`, "error"),
+  });
+  ctx.ui.notify("Compaction started.", "info");
 }
 
 async function handleQueueCommand(pi: ExtensionAPI, ctx: ExtensionCommandContext, rest: string[]): Promise<void> {

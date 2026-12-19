@@ -122,6 +122,27 @@ export interface EndpointFallbackConfig {
   targets: FallbackTarget[];
 }
 
+export interface RequestLimitsConfig {
+  /** Explicitly turn request-limit handling on or off. Absent requestLimits means off unless a model inputLimits cap exists. */
+  enabled?: boolean;
+  /** Hard serialized request-body cap in bytes (wins over maxBodyMiB when both are set). */
+  maxBodyBytes?: number;
+  /** Hard serialized request-body cap in binary MiB (1 MiB = 1,048,576 bytes). */
+  maxBodyMiB?: number;
+  /** Percentage of the cap that first emits a warning (default 75). */
+  warningPercent?: number;
+  /** Percentage of the cap that triggers proactive compaction (default 85). */
+  autoCompactPercent?: number;
+  /** Percentage of the cap a proactive compaction should leave behind (default 55). */
+  targetPercent?: number;
+  /** Enable proactive automatic compaction before a request crosses the cap (default true). */
+  autoCompact?: boolean;
+  /** Maximum consecutive proactive compaction attempts before backing off (default 2). */
+  maxCompactionAttempts?: number;
+  /** Show warning/compaction/blocked notifications (default true). */
+  showNotifications?: boolean;
+}
+
 export interface EndpointProfile {
   id: string;
   enabled: boolean;
@@ -136,6 +157,8 @@ export interface EndpointProfile {
   modelOverrides?: Record<string, Partial<ModelConfig>>;
   /** Manual reasoning_effort values the endpoint accepts; wins over probe results. */
   reasoningEfforts?: string[];
+  /** Optional request-body byte cap and proactive compaction policy. */
+  requestLimits?: RequestLimitsConfig;
   /** Optional cross-process request concurrency and queue settings. */
   queue?: EndpointQueueConfig;
   /** Optional explicit ordered provider/model fallback targets. */

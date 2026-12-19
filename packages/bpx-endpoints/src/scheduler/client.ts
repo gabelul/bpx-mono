@@ -496,6 +496,7 @@ export class SchedulerRuntime {
 				endpointApi: route.endpointApi,
 				upstreamBaseUrl: normalizeUpstreamBase(route.upstreamBaseUrl).href,
 				concurrencyGroup: route.concurrencyGroup,
+				...(route.maxRequestBodyBytes !== undefined ? { maxRequestBodyBytes: route.maxRequestBodyBytes } : {}),
 				policy: route.policy,
 			};
 			const response = await daemonHttpRequest(state, "POST", "/v1/routes", { body: JSON.stringify(payload), timeoutMs: 3000 });

@@ -167,7 +167,17 @@ export class SchedulerEngine {
 		};
 	}
 
-	getRoute(routeId: string): { routeId: string; profileId: string; groupId: string; upstreamOrigin: string; basePath: string; endpointApi: string } | undefined {
+	getRoute(
+		routeId: string,
+	): {
+		routeId: string;
+		profileId: string;
+		groupId: string;
+		upstreamOrigin: string;
+		basePath: string;
+		endpointApi: string;
+		maxRequestBodyBytes?: number;
+	} | undefined {
 		const route = this.routes.get(routeId);
 		if (!route) return undefined;
 		return {
@@ -177,6 +187,7 @@ export class SchedulerEngine {
 			upstreamOrigin: route.upstreamOrigin,
 			basePath: route.basePath,
 			endpointApi: route.registration.endpointApi,
+			...(route.registration.maxRequestBodyBytes !== undefined ? { maxRequestBodyBytes: route.registration.maxRequestBodyBytes } : {}),
 		};
 	}
 

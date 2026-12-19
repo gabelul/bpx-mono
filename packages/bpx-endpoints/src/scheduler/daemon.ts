@@ -87,6 +87,7 @@ interface LeaseContext {
 
 interface ProxyContext {
 	entry?: RequestRecord;
+	preloadedBody?: Buffer;
 	clientClosed: boolean;
 	finished: boolean;
 	headersSent: boolean;
@@ -746,6 +747,11 @@ function validateRouteRegistration(value: unknown): RouteRegistration {
 		if (group.length > 128 || /[\u0000-\u001f]/.test(group)) throw new Error("concurrencyGroup is invalid");
 		registration.concurrencyGroup = group;
 	}
+	if (value.maxRequestBodyBytes !== undefined) {
+		const limit = positiveInteger(value.maxRequestBodyBytes, MAX_BODY_BYTES, "maxRequestBodyBytes", 1);
+		if (limit > MAX_BODY_BYTES) throw new Error(`maxRequestBodyBytes exceeds daemon limit ${MAX_BODY_BYTES}`);
+		registration.maxRequestBodyBytes = limit;
+	}
 	return registration;
 }
 
@@ -794,6 +800,34 @@ async function handleProxyRequest(req: IncomingMessage, res: ServerResponse, req
 		respondJson(res, 403, { error: { message: "path is outside the registered upstream base path", type: "forbidden" } });
 		return;
 	}
+	// For profiles with a configured body cap, read the body before queue
+	// admission so an oversized request is rejected with 413 without holding a
+	// concurrency slot or waiting in the queue. Profiles without a cap keep the
+	// original lazy read (only active requests buffer their body).
+	let preloadedBody: Buffer | undefined;
+	if (route.maxRequestBodyBytes !== undefined) {
+		const bodyLimit = route.maxRequestBodyBytes;
+		try {
+			preloadedBody = await readBody(req, bodyLimit, undefined, UPLOAD_TIMEOUT_MS);
+		} catch (error) {
+			if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+				const tooLarge = error instanceof Error && error.message === "request body too large";
+				const uploadTimeout = error instanceof Error && error.message === "request body timeout";
+				respondJson(res, tooLarge ? 413 : uploadTimeout ? 408 : 400, {
+					error: {
+						message: tooLarge
+							? `request body too large for ${route.profileId}: ${bodyLimit} byte cap`
+							: uploadTimeout
+								? "request body upload timed out"
+								: "failed to read request body",
+						type: tooLarge ? "payload_too_large" : uploadTimeout ? "upload_timeout" : "bad_request",
+					},
+				});
+			}
+			return;
+		}
+		if (req.aborted || res.destroyed) return;
+	}
 	const query = requestUrl.search;
 	const meta = {
 		model: safeHeader(req, HEADER_MODEL, 128),
@@ -802,6 +836,7 @@ async function handleProxyRequest(req: IncomingMessage, res: ServerResponse, req
 		project: safeHeader(req, HEADER_CLIENT_PROJECT, 128),
 	};
 	const ctx: ProxyContext = {
+		...(preloadedBody !== undefined ? { preloadedBody } : {}),
 		clientClosed: false,
 		finished: false,
 		headersSent: false,
@@ -919,7 +954,8 @@ async function dispatchUpstream(
 	if (ctx.finished || ctx.clientClosed || entry.finished || entry.state !== "active") return;
 	const attemptAbort = new AbortController();
 	ctx.currentAbort = attemptAbort;
-	let body = bodies.get(entry.id);
+	let body = bodies.get(entry.id) ?? ctx.preloadedBody;
+	ctx.preloadedBody = undefined;
 	if (body === undefined) {
 		try {
 			body = await readBody(req, MAX_BODY_BYTES, attemptAbort.signal, UPLOAD_TIMEOUT_MS);
@@ -941,8 +977,8 @@ async function dispatchUpstream(
 			return;
 		}
 		if (ctx.finished || ctx.clientClosed || entry.finished) return;
-		bodies.set(entry.id, body);
 	}
+	bodies.set(entry.id, body);
 	if (entry.finished || entry.state !== "active" || ctx.clientClosed) return;
 	let upstreamUrl: URL;
 	try {
@@ -1088,6 +1124,7 @@ async function handleUpstreamResponse(
 
 function cleanupProxyContext(entryId: string, ctx: ProxyContext): void {
 	bodies.delete(entryId);
+	ctx.preloadedBody = undefined;
 	if (ctx.currentAbort) {
 		ctx.currentAbort = undefined;
 	}

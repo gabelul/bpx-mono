@@ -25,6 +25,7 @@ import {
 	openAIResponsesApi,
 } from "@earendil-works/pi-ai/compat";
 import { effectiveEndpointQueueConfig, isQueueTransportSupported, queuePolicyFromConfig, queueTransportDiagnostic, queueTransportMode, resolveEndpointQueueConfig } from "./queue-config.js";
+import { profileRequestLimitBytes } from "./request-limits.js";
 import { resolveApiKey, resolveProfileBaseUrl } from "./refresh.js";
 import { runWithQueuedFetch } from "./queue-fetch-scope.js";
 import { LeaseError, SchedulerRuntime, makeRouteId, type ClientMetadata, type ClientRouteSpec, type LeaseConnection } from "./scheduler/client.js";
@@ -143,6 +144,7 @@ export async function buildQueueRoutes(input: {
 	if (upstreamBases.size === 0) return { error: `Profile ${input.profile.id} has no upstream baseUrl to register with the scheduler` };
 	const policy = queuePolicyFromConfig(queue);
 	const routeProfileId = input.routeProfileId ?? input.profile.id;
+	const maxRequestBodyBytes = profileRequestLimitBytes(input.profile);
 	const routes: ClientRouteSpec[] = [...upstreamBases].map((upstreamBaseUrl) => ({
 		routeId: makeRouteId(routeProfileId, upstreamBaseUrl),
 		profileId: input.profile.id,
@@ -150,6 +152,7 @@ export async function buildQueueRoutes(input: {
 		endpointApi: providerApi,
 		upstreamBaseUrl,
 		concurrencyGroup: queue.concurrencyGroup,
+		...(maxRequestBodyBytes !== undefined ? { maxRequestBodyBytes } : {}),
 		policy,
 	}));
 	return { routes, policy, providerApi };
@@ -393,19 +396,20 @@ export async function createQueuedStreamSimpleForProfile(input: {
 /** Direct adapter streamSimple for unqueued fallback targets; no scheduler wrapper. */
 export function createDirectStreamSimple(
 	api: string,
+	options: { preserveRetries?: boolean } = {},
 ): ((model: Model<Api>, context: Context, options?: SimpleStreamOptions) => AssistantMessageEventStream) | undefined {
+	const adapter = (opts?: SimpleStreamOptions) =>
+		(options.preserveRetries ? { ...(opts ?? {}) } : { ...(opts ?? {}), maxRetries: 0 }) as SimpleStreamOptions & { maxRetries?: number };
 	const proxy = streamsForApi(api);
 	if (proxy) {
-		return (model, context, options) => {
-			const adapterOptions = { ...(options ?? {}), maxRetries: 0 } as SimpleStreamOptions & { maxRetries?: number };
-			return proxy.streamSimple(model, context as Parameters<typeof proxy.streamSimple>[1], adapterOptions);
+		return (model, context, opts) => {
+			return proxy.streamSimple(model, context as Parameters<typeof proxy.streamSimple>[1], adapter(opts));
 		};
 	}
 	const lease = leaseStreamsForApi(api);
 	if (lease) {
-		return (model, context, options) => {
-			const adapterOptions = { ...(options ?? {}), maxRetries: 0 } as SimpleStreamOptions & { maxRetries?: number };
-			return lease.streamSimple(model, context, adapterOptions);
+		return (model, context, opts) => {
+			return lease.streamSimple(model, context, adapter(opts));
 		};
 	}
 	return undefined;

@@ -146,7 +146,8 @@ var SchedulerEngine = class {
       groupId: route.groupId,
       upstreamOrigin: route.upstreamOrigin,
       basePath: route.basePath,
-      endpointApi: route.registration.endpointApi
+      endpointApi: route.registration.endpointApi,
+      ...route.registration.maxRequestBodyBytes !== void 0 ? { maxRequestBodyBytes: route.registration.maxRequestBodyBytes } : {}
     };
   }
   admit(routeId, meta, hooks) {
@@ -1471,6 +1472,11 @@ function validateRouteRegistration(value) {
     if (group.length > 128 || /[\u0000-\u001f]/.test(group)) throw new Error("concurrencyGroup is invalid");
     registration.concurrencyGroup = group;
   }
+  if (value.maxRequestBodyBytes !== void 0) {
+    const limit = positiveInteger(value.maxRequestBodyBytes, MAX_BODY_BYTES, "maxRequestBodyBytes", 1);
+    if (limit > MAX_BODY_BYTES) throw new Error(`maxRequestBodyBytes exceeds daemon limit ${MAX_BODY_BYTES}`);
+    registration.maxRequestBodyBytes = limit;
+  }
   return registration;
 }
 function normalizePolicy(value) {
@@ -1517,6 +1523,26 @@ async function handleProxyRequest(req, res, requestUrl) {
     respondJson(res, 403, { error: { message: "path is outside the registered upstream base path", type: "forbidden" } });
     return;
   }
+  let preloadedBody;
+  if (route.maxRequestBodyBytes !== void 0) {
+    const bodyLimit = route.maxRequestBodyBytes;
+    try {
+      preloadedBody = await readBody(req, bodyLimit, void 0, UPLOAD_TIMEOUT_MS);
+    } catch (error) {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        const tooLarge = error instanceof Error && error.message === "request body too large";
+        const uploadTimeout = error instanceof Error && error.message === "request body timeout";
+        respondJson(res, tooLarge ? 413 : uploadTimeout ? 408 : 400, {
+          error: {
+            message: tooLarge ? `request body too large for ${route.profileId}: ${bodyLimit} byte cap` : uploadTimeout ? "request body upload timed out" : "failed to read request body",
+            type: tooLarge ? "payload_too_large" : uploadTimeout ? "upload_timeout" : "bad_request"
+          }
+        });
+      }
+      return;
+    }
+    if (req.aborted || res.destroyed) return;
+  }
   const query = requestUrl.search;
   const meta = {
     model: safeHeader(req, HEADER_MODEL, 128),
@@ -1525,6 +1551,7 @@ async function handleProxyRequest(req, res, requestUrl) {
     project: safeHeader(req, HEADER_CLIENT_PROJECT, 128)
   };
   const ctx = {
+    ...preloadedBody !== void 0 ? { preloadedBody } : {},
     clientClosed: false,
     finished: false,
     headersSent: false
@@ -1629,7 +1656,8 @@ async function dispatchUpstream(entry, ctx, req, res, route, upstreamPath, query
   if (ctx.finished || ctx.clientClosed || entry.finished || entry.state !== "active") return;
   const attemptAbort = new AbortController();
   ctx.currentAbort = attemptAbort;
-  let body = bodies.get(entry.id);
+  let body = bodies.get(entry.id) ?? ctx.preloadedBody;
+  ctx.preloadedBody = void 0;
   if (body === void 0) {
     try {
       body = await readBody(req, MAX_BODY_BYTES, attemptAbort.signal, UPLOAD_TIMEOUT_MS);
@@ -1651,8 +1679,8 @@ async function dispatchUpstream(entry, ctx, req, res, route, upstreamPath, query
       return;
     }
     if (ctx.finished || ctx.clientClosed || entry.finished) return;
-    bodies.set(entry.id, body);
   }
+  bodies.set(entry.id, body);
   if (entry.finished || entry.state !== "active" || ctx.clientClosed) return;
   let upstreamUrl;
   try {
@@ -1782,6 +1810,7 @@ async function handleUpstreamResponse(entry, ctx, res, upstreamRes, upstreamReq)
 }
 function cleanupProxyContext(entryId, ctx) {
   bodies.delete(entryId);
+  ctx.preloadedBody = void 0;
   if (ctx.currentAbort) {
     ctx.currentAbort = void 0;
   }

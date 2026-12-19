@@ -1,10 +1,12 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerGeneratedProviders, registerEndpointCommand } from "./src/command.js";
 import { setQueueSessionMetadata } from "./src/queue-runtime.js";
+import { registerRequestLimitHandlers } from "./src/request-limits-runtime.js";
 
 export default async function bpxEndpoints(pi: ExtensionAPI): Promise<void> {
   const startupState = await registerGeneratedProviders(pi);
   registerEndpointCommand(pi);
+  registerRequestLimitHandlers(pi);
   pi.on("session_start", async (_event, ctx) => {
     try {
       const sessionManager = ctx.sessionManager as { getSessionId?: () => string; getCwd?: () => string } | undefined;
