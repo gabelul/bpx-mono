@@ -406,6 +406,55 @@ describe("byte-aware compaction planner", () => {
     expect(result.code).toBe("no_reducible_context");
   });
 
+  it("stops bounded summarization without emitting a compaction when aborted mid-summary", async () => {
+    const oldUser = { role: "user", content: [{ type: "text", text: "u".repeat(30_000) }], timestamp: 1 };
+    const oldAssistant = { role: "assistant", content: [{ type: "text", text: "a".repeat(30_000) }], timestamp: 2 };
+    const recentUser = { role: "user", content: [{ type: "text", text: "current request" }], timestamp: 3 };
+    const projection = fakeProjection([
+      { id: "u1", message: oldUser },
+      { id: "a1", message: oldAssistant },
+      { id: "u2", message: recentUser },
+    ]);
+    const controller = new AbortController();
+    const registry: SummaryModelRegistryLike & { calls: number } = {
+      calls: 0,
+      async getApiKeyAndHeaders() {
+        return { ok: true, apiKey: "sk-test" };
+      },
+      streamSimple(_model: unknown, _context: unknown, options?: unknown) {
+        this.calls += 1;
+        return {
+          result() {
+            return new Promise((_resolve, reject) => {
+              const signal = (options as { signal?: AbortSignal } | undefined)?.signal;
+              if (signal?.aborted) {
+                reject(new Error("aborted during summary"));
+                return;
+              }
+              signal?.addEventListener("abort", () => reject(new Error("aborted during summary")), { once: true });
+            });
+          },
+        } as never;
+      },
+    };
+    const pending = planByteCompaction({
+      sessionManager: fakeSession(projection),
+      model: modelFor(),
+      modelRegistry: registry,
+      resolved: resolvedLimits(100_000),
+      calibrationOverheadBytes: 0,
+      signal: controller.signal,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    controller.abort();
+    const result = await pending;
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("summary_failed");
+    expect(result.message).toContain("aborted during summary");
+    expect(registry.calls).toBe(1);
+  });
+
   it("falls back to branch entries when buildSessionProjection is unavailable", async () => {
     const entries: FakeEntry[] = [
       { type: "message", id: "u1", message: { role: "user", content: [{ type: "text", text: "x".repeat(60_000) }], timestamp: 1 } },
@@ -556,6 +605,42 @@ describe("extension hooks", () => {
     );
     expect(result).toEqual({ cancel: true });
     expect(registry.calls).toBe(0);
+  });
+
+  it("cancels locally-triggered overflow recovery without counting an attempt when the compaction signal aborts", async () => {
+    const handlers = new Map<string, (event: any, ctx: any) => any>();
+    registerRequestLimitHandlers({ on(event: string, handler: any) { handlers.set(event, handler); } } as never);
+    const upstream = await startMockUpstream({ handler: async (ctx) => ctx.sendSse(openAiChunks("ok"), 0) });
+    mocks.push(upstream);
+    configureRequestLimitRuntime(managedWith(mockProfile({
+      requestLimits: { maxBodyBytes: 500, autoCompactPercent: 85, maxCompactionAttempts: 2, showNotifications: false },
+    })));
+    const model = modelFor("mock");
+    model.baseUrl = upstream.baseUrl;
+    const wrapped = wrapStreamSimpleWithRequestLimits(createDirectStreamSimple("openai-completions")!, "mock");
+    const blocked = await runStream(wrapped(model, { messages: [{ role: "user", content: "x".repeat(2000), timestamp: 1 }] }, { apiKey: "sk-test", sessionId: "session-cancel" } as never));
+    expect(blocked.error).toBeTruthy();
+    const entries: FakeEntry[] = [
+      { type: "message", id: "u1", message: { role: "user", content: [{ type: "text", text: "old" }], timestamp: 1 } },
+      { type: "message", id: "u2", message: { role: "user", content: [{ type: "text", text: "current" }], timestamp: 2 } },
+    ];
+    const registry = fakeRegistry();
+    const controller = new AbortController();
+    controller.abort();
+    const ctx = {
+      model,
+      modelRegistry: registry,
+      sessionManager: { ...fakeSession(undefined, entries), getSessionId: () => "session-cancel" },
+      ui: { notify: () => undefined },
+    };
+    const result = await handlers.get("session_before_compact")!(
+      { reason: "overflow", willRetry: true, branchEntries: entries, signal: controller.signal },
+      ctx,
+    );
+    expect(result).toEqual({ cancel: true });
+    expect(registry.calls).toBe(0);
+    expect(getRequestLimitStats("mock")?.attempts ?? 0).toBe(0);
+    expect(getRequestLimitStats("mock")?.compactions ?? 0).toBe(0);
   });
 
   it("does not cancel native threshold compaction when the byte planner has no cut", async () => {

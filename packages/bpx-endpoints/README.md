@@ -35,7 +35,7 @@ pi install npm:@booplex/bpx-endpoints
 
 1. Run `/endpoints` and press `a` to add an endpoint.
 2. Fill in the form: an id, the base URL (`http://localhost:11434/v1` for a local Ollama, say), the API protocol, and the key — or Authentication None for open local endpoints.
-3. Choose how models are discovered: the endpoint's own `/models` list (default) or manual ids. Open **Queue & Concurrency** if the provider limits concurrent requests. Press `ctrl+t` to test the connection, `ctrl+s` to save.
+3. Choose how models are discovered: the endpoint's own `/models` list (default) or manual ids. Open **Queue & Concurrency** if the provider limits concurrent requests, or **Request Limits** to set a request-body byte cap and auto-compaction policy. Press `ctrl+t` to test the connection, `ctrl+s` to save.
 
 That's it. The models register into your running pi session immediately — no restart, no hand-written JSON. From the manager you can refresh (`r`), edit, clone (`y`), delete (`x`), toggle on/off (`o`, or `/endpoints on|off <id>`), and drill into per-model settings.
 
@@ -261,6 +261,8 @@ Known bypasses, documented rather than hidden:
 
 In `/endpoints`, edit an endpoint and open **Queue & Concurrency**. It holds the same nine settings as the JSON block. While an endpoint is enabled, the list shows compact live state after the usual metadata — e.g. `1/1 active · 4 queued`, with `paused` or `cooldown` when relevant. The endpoint list polls the daemon every couple of seconds and redraws only when counts change, so it doesn't flicker.
 
+The **Request Limits** section in the same edit form edits the profile's byte cap, warning/auto-compact/target percentages, max attempts, and notification toggle without touching JSON.
+
 `/endpoints queue` opens a detailed read-only view with per-group active/waiting counts, queue positions, model, request age and wait time, client PID, Pi session id where available, project basename where safely available, retry count, cooldown, completed/failed/canceled/timed-out counts, upstream 429 count, retry count, and average/p95 queue wait. It never shows prompts, completions, API keys or request headers.
 
 `pause` stops dispatching new requests without touching active ones. `clear` only cancels pending requests and asks for confirmation. `cancel` on an active request asks explicitly before aborting the upstream stream; canceling a queued request is immediate.
@@ -365,7 +367,7 @@ Example: give every model on a profile the same request-body budget and image re
       "inputLimits": {
         "maxRequestBytes": 8388608,
         "images": {
-          "resize": { "maxWidth": 1280, "maxHeight": 1280, "maxBytes": 350000, "jpegQuality": 70 }
+          "resize": { "maxWidth": 1280, "maxHeight": 1280, "maxBytes": 200000, "jpegQuality": 70 }
         }
       }
     }
@@ -377,7 +379,7 @@ Pi applies `inputLimits.images.resize` when encoding new images and bpx-endpoint
 
 ## Request body limits and proactive compaction
 
-Providers can enforce an undocumented request-body cap that is independent of the advertised context window. Baudwell's `/v1` endpoint, for example, returns HTTP 400 `Request body exceeds the 8 MiB limit.` while advertising a 1M-token context — a long session of base64 screenshots blows past the byte cap even though token-based compaction never sees a problem.
+Providers can enforce an undocumented request-body cap that is independent of the advertised context window. Baudwell's upstream provider for `deepseek-v4.1-flash-1214`, for example, rejects requests above 8 MiB while the model advertises a 1M-token context; Baudwell's own gateway accepts up to 32 MB. The upstream returns HTTP 400 `Request body exceeds the 8 MiB limit.` — a long session of base64 screenshots blows past the byte cap even though token-based compaction never sees a problem. Baudwell's own guidance is 1280px JPEG/WebP screenshots around 100–200 KB each, which the example `inputLimits.images.resize` cap above matches.
 
 `requestLimits` makes the byte budget explicit and handles it at two layers:
 
@@ -403,7 +405,7 @@ Providers can enforce an undocumented request-body cap that is independent of th
 - **Exact guard** — `maxBodyMiB` is binary (8 MiB = 8,388,608 bytes). The effective cap is the lower of the profile cap and the model card's `inputLimits.maxRequestBytes`, so existing wildcard overrides keep working. Every request whose final provider payload exceeds the cap is rejected locally with an overflow-classified `413` error; nothing oversized reaches the upstream. Queued profiles also get a pre-admission daemon check for oversized `Content-Length` and bounded streaming validation at dispatch, both returning `413 payload_too_large`. A model with `inputLimits.maxRequestBytes` but no `requestLimits` block still gets the exact guard; an explicit `enabled: false` turns all request-limit handling off for that profile.
 - **Proactive compaction** — on each completed turn, the next request's bytes are estimated from the last exact payload plus the provider-neutral message delta. At `warningPercent` a notification fires once per episode. At `autoCompactPercent` bpx-endpoints plans a byte-aware compaction, summarizes old messages in bounded chunks (so the summarization request itself stays under the cap), and installs a compaction checkpoint at the `turn_end` boundary on Pi 1.10+ (or via `session_before_compact` on older builds and on overflow recovery). The target is `targetPercent` of the cap; if the newest tool output or image alone cannot fit the target, automatic compaction is skipped with a clear notice instead of silently dropping what the user is working on. `maxCompactionAttempts` bounds retries when a compacted request is still over the threshold.
 - **Recovery** — local limit rejections use Pi's overflow-classified `413 request_too_large` error, and Pi's recognized overflow errors (HTTP 413 or a body-size message matching its overflow detector) route into the same byte-aware planner through `session_before_compact`. Local byte-overflow respects `autoCompact` and `maxCompactionAttempts`; native manual/threshold compaction is never cancelled just because the byte planner declines a cut. Summarization calls use the profile's provider/queue and are themselves guarded, so a compaction request cannot hold a queue slot while waiting on itself or bypass the cap. Vendor-specific byte-error text that Pi does not recognize as overflow will not trigger automatic recovery; the proactive guard keeps such requests from being sent.
-- **Diagnostics** — `/endpoints limits` prints the effective cap/source, thresholds, live request/blocked/compaction counters, last payload category breakdown (images, tool results, messages, system, tools), and the last compaction result. `/endpoints limits <id> key=value...` edits a profile (`enabled`, `maxBodyMiB`, `maxBodyBytes`, `warningPercent`, `autoCompactPercent`, `targetPercent`, `autoCompact`, `maxCompactionAttempts`, `showNotifications`), applies it immediately, and persists it. `/endpoints compact` triggers manual compaction using the same byte-aware planner.
+- **Diagnostics** — `/endpoints limits` prints the effective cap/source, thresholds, live request/blocked/compaction counters, last payload category breakdown (images, tool results, messages, system, tools), and the last compaction result. `/endpoints limits <id> key=value...` edits a profile (`enabled`, `maxBodyMiB`, `maxBodyBytes`, `warningPercent`, `autoCompactPercent`, `targetPercent`, `autoCompact`, `maxCompactionAttempts`, `showNotifications`), applies it immediately, and persists it. The edit form's **Request Limits** subview edits the same settings. `/endpoints compact` triggers manual compaction using the same byte-aware planner.
 
 Proactive `turn_end` boundary compaction needs Pi 1.10+ (where boundary drafts exist); older Pi builds still load the extension and use the exact guard plus byte-aware `session_before_compact` on manual/overflow compaction. A compacted request that is still over the cap after `maxCompactionAttempts` stops with a notice suggesting `/compact` — text and tool schemas alone can exceed a cap even with an empty conversation.
 

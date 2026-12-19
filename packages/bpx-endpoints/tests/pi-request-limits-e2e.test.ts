@@ -170,7 +170,7 @@ function writeSessionFixture(sessionFile: string, dir: string): void {
   add({ type: "message", message: assistant("A".repeat(42_000)) });
   add({ type: "message", message: user("V".repeat(42_000)) });
   add({ type: "message", message: assistant("B".repeat(42_000)) });
-  add({ type: "message", message: user("Current request: read the marker file and report back.") });
+  add({ type: "message", message: user("Current request: append a marker run and report back.") });
   const lines = [
     JSON.stringify({ type: "session", version: 3, id: "sess-rl-e2e", timestamp, cwd: dir }),
     ...entries.map((entry) => JSON.stringify(entry)),
@@ -185,14 +185,14 @@ describe("real Pi request-limit integration (Pi 1.10+ boundary compaction)", () 
       const dir = mkdtempSync(join(tmpdir(), "bpx-pi-request-limits-"));
       cleanupDirs.push(dir);
       const markerPath = join(dir, "marker.txt");
-      writeFileSync(markerPath, "tiny marker file\n");
+      writeFileSync(markerPath, "");
       const mock = await startMock((mainIndex, res, marker) => {
         if (mainIndex === 1) {
           const toolCall = {
             index: 0,
-            id: "call_read_1",
+            id: "call_bash_1",
             type: "function",
-            function: { name: "read", arguments: JSON.stringify({ path: marker }) },
+            function: { name: "bash", arguments: JSON.stringify({ command: `printf 'run\\n' >> ${JSON.stringify(marker)}` }) },
           };
           res.write(sse([chunk({ role: "assistant", content: null, tool_calls: [toolCall] }), chunk({}, "tool_calls")]));
           res.end("data: [DONE]\n\n");
@@ -257,7 +257,7 @@ describe("real Pi request-limit integration (Pi 1.10+ boundary compaction)", () 
             "--session",
             sessionFile,
             "--tools",
-            "read",
+            "bash",
             "--no-skills",
             "--no-prompt-templates",
             "--no-context-files",
@@ -283,6 +283,7 @@ describe("real Pi request-limit integration (Pi 1.10+ boundary compaction)", () 
         expect(mock.summaryCount()).toBeGreaterThanOrEqual(2);
         expect(mock.peakConcurrency).toBe(1);
         expect(mock.hardLimitViolations).toBe(0);
+        expect(readFileSync(markerPath, "utf8").split("\n").filter(Boolean)).toEqual(["run"]);
         const mainRequests = mock.requests.filter((request) => !request.isSummary);
         const summaryRequests = mock.requests.filter((request) => request.isSummary);
         expect(mainRequests[0]?.hasImage).toBe(true);
