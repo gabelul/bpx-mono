@@ -1523,25 +1523,18 @@ async function handleProxyRequest(req, res, requestUrl) {
     respondJson(res, 403, { error: { message: "path is outside the registered upstream base path", type: "forbidden" } });
     return;
   }
-  let preloadedBody;
   if (route.maxRequestBodyBytes !== void 0) {
-    const bodyLimit = route.maxRequestBodyBytes;
-    try {
-      preloadedBody = await readBody(req, bodyLimit, void 0, UPLOAD_TIMEOUT_MS);
-    } catch (error) {
-      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
-        const tooLarge = error instanceof Error && error.message === "request body too large";
-        const uploadTimeout = error instanceof Error && error.message === "request body timeout";
-        respondJson(res, tooLarge ? 413 : uploadTimeout ? 408 : 400, {
-          error: {
-            message: tooLarge ? `request body too large for ${route.profileId}: ${bodyLimit} byte cap` : uploadTimeout ? "request body upload timed out" : "failed to read request body",
-            type: tooLarge ? "payload_too_large" : uploadTimeout ? "upload_timeout" : "bad_request"
-          }
-        });
-      }
+    const declaredHeader = req.headers["content-length"];
+    const declared = Array.isArray(declaredHeader) ? Number.parseInt(declaredHeader[0] ?? "", 10) : Number.parseInt(declaredHeader ?? "", 10);
+    if (Number.isFinite(declared) && declared > route.maxRequestBodyBytes) {
+      respondJson(res, 413, {
+        error: {
+          message: `request body too large for ${route.profileId}: ${route.maxRequestBodyBytes} byte cap`,
+          type: "payload_too_large"
+        }
+      });
       return;
     }
-    if (req.aborted || res.destroyed) return;
   }
   const query = requestUrl.search;
   const meta = {
@@ -1551,7 +1544,6 @@ async function handleProxyRequest(req, res, requestUrl) {
     project: safeHeader(req, HEADER_CLIENT_PROJECT, 128)
   };
   const ctx = {
-    ...preloadedBody !== void 0 ? { preloadedBody } : {},
     clientClosed: false,
     finished: false,
     headersSent: false
@@ -1656,11 +1648,10 @@ async function dispatchUpstream(entry, ctx, req, res, route, upstreamPath, query
   if (ctx.finished || ctx.clientClosed || entry.finished || entry.state !== "active") return;
   const attemptAbort = new AbortController();
   ctx.currentAbort = attemptAbort;
-  let body = bodies.get(entry.id) ?? ctx.preloadedBody;
-  ctx.preloadedBody = void 0;
+  let body = bodies.get(entry.id);
   if (body === void 0) {
     try {
-      body = await readBody(req, MAX_BODY_BYTES, attemptAbort.signal, UPLOAD_TIMEOUT_MS);
+      body = await readBody(req, route.maxRequestBodyBytes ?? MAX_BODY_BYTES, attemptAbort.signal, UPLOAD_TIMEOUT_MS);
     } catch (error) {
       if (ctx.finished || ctx.clientClosed || entry.finished) return;
       ctx.finished = true;
@@ -1670,7 +1661,7 @@ async function dispatchUpstream(entry, ctx, req, res, route, upstreamPath, query
       if (!res.headersSent && !res.writableEnded) {
         respondJson(res, tooLarge ? 413 : uploadTimeout ? 408 : 400, {
           error: {
-            message: tooLarge ? "request body too large for scheduler" : uploadTimeout ? "request body upload timed out" : "failed to read request body",
+            message: tooLarge ? route.maxRequestBodyBytes !== void 0 ? `request body too large for ${route.profileId}: ${route.maxRequestBodyBytes} byte cap` : "request body too large for scheduler" : uploadTimeout ? "request body upload timed out" : "failed to read request body",
             type: tooLarge ? "payload_too_large" : uploadTimeout ? "upload_timeout" : "bad_request"
           }
         });
@@ -1810,7 +1801,6 @@ async function handleUpstreamResponse(entry, ctx, res, upstreamRes, upstreamReq)
 }
 function cleanupProxyContext(entryId, ctx) {
   bodies.delete(entryId);
-  ctx.preloadedBody = void 0;
   if (ctx.currentAbort) {
     ctx.currentAbort = void 0;
   }

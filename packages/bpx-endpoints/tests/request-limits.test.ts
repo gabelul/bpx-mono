@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Api, Context, Model } from "@earendil-works/pi-ai";
+import { endpointDraftFromProfile, profileFromEndpointDraft } from "../src/endpoint-manager.js";
+import { createFallbackStreamSimple } from "../src/fallback.js";
 import { createDirectStreamSimple } from "../src/queue-runtime.js";
 import {
   classifyPayloadBytes,
@@ -219,7 +221,10 @@ function fakeSession(projection?: ReturnType<typeof fakeProjection>, branchEntri
   };
 }
 
-function fakeRegistry(onCall?: (context: unknown, options: unknown) => void): SummaryModelRegistryLike & { calls: number } {
+function fakeRegistry(
+  onCall?: (context: unknown, options: unknown) => void,
+  summaryText = "BOUNDED SUMMARY",
+): SummaryModelRegistryLike & { calls: number } {
   return {
     calls: 0,
     async getApiKeyAndHeaders() {
@@ -232,7 +237,7 @@ function fakeRegistry(onCall?: (context: unknown, options: unknown) => void): Su
         async result() {
           return {
             role: "assistant",
-            content: [{ type: "text", text: "BOUNDED SUMMARY" }],
+            content: [{ type: "text", text: summaryText }],
             api: "openai-completions",
             provider: "mock",
             model: "test-model",
@@ -331,6 +336,76 @@ describe("byte-aware compaction planner", () => {
     expect(registry.calls).toBeGreaterThanOrEqual(2);
   });
 
+  it("protects the current user turn and its tool exchange from compaction", async () => {
+    const oldUser = { role: "user", content: [{ type: "text", text: "OLD_HISTORY_".repeat(3000) }], timestamp: 1 };
+    const oldAssistant = { role: "assistant", content: [{ type: "text", text: "a".repeat(30_000) }], timestamp: 2 };
+    const currentUser = { role: "user", content: [{ type: "text", text: `CURRENT_SECRET ${"c".repeat(40_000)}` }], timestamp: 3 };
+    const currentAssistant = { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "read", arguments: { path: "/x" } }], timestamp: 4 };
+    const projection = fakeProjection([
+      { id: "u1", message: oldUser },
+      { id: "a1", message: oldAssistant },
+      { id: "u2", message: currentUser },
+      { id: "a2", message: currentAssistant },
+    ]);
+    let summaryContextText = "";
+    const registry = fakeRegistry((context) => {
+      summaryContextText += JSON.stringify(context) + "\n";
+    });
+    const result = await planByteCompaction({
+      sessionManager: fakeSession(projection),
+      model: modelFor(),
+      modelRegistry: registry,
+      resolved: resolvedLimits(100_000),
+      calibrationOverheadBytes: 0,
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.plan.firstKeptEntryId).toBe("u2");
+    expect(result.plan.keptMessages).toBe(2);
+    expect(summaryContextText).toContain("OLD_HISTORY_");
+    expect(summaryContextText).not.toContain("CURRENT_SECRET");
+  });
+
+  it("never commits a compaction that fails to reduce bytes", async () => {
+    const oldUser = { role: "user", content: [{ type: "text", text: "small old" }], timestamp: 1 };
+    const currentUser = { role: "user", content: [{ type: "text", text: "current" }], timestamp: 2 };
+    const projection = fakeProjection([
+      { id: "u1", message: oldUser },
+      { id: "u2", message: currentUser },
+    ]);
+    const result = await planByteCompaction({
+      sessionManager: fakeSession(projection),
+      model: modelFor(),
+      modelRegistry: fakeRegistry(undefined, "GIGANTIC_SUMMARY_".repeat(10_000)),
+      resolved: resolvedLimits(1_000_000, { targetPercent: 50 }),
+      calibrationOverheadBytes: 0,
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.message).toMatch(/would not reduce|would still exceed/);
+  });
+
+  it("refuses when the protected current turn alone cannot fit the cap", async () => {
+    const oldUser = { role: "user", content: [{ type: "text", text: "old" }], timestamp: 1 };
+    const currentUser = { role: "user", content: [{ type: "text", text: "x".repeat(200_000) }], timestamp: 2 };
+    const currentAssistant = { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "read", arguments: {} }], timestamp: 3 };
+    const projection = fakeProjection([
+      { id: "u1", message: oldUser },
+      { id: "u2", message: currentUser },
+      { id: "a2", message: currentAssistant },
+    ]);
+    const result = await planByteCompaction({
+      sessionManager: fakeSession(projection),
+      model: modelFor(),
+      modelRegistry: fakeRegistry(),
+      resolved: resolvedLimits(100_000),
+      calibrationOverheadBytes: 0,
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("no_reducible_context");
+  });
+
   it("falls back to branch entries when buildSessionProjection is unavailable", async () => {
     const entries: FakeEntry[] = [
       { type: "message", id: "u1", message: { role: "user", content: [{ type: "text", text: "x".repeat(60_000) }], timestamp: 1 } },
@@ -362,7 +437,7 @@ describe("extension hooks", () => {
     const upstream = await startMockUpstream({ handler: async (ctx) => ctx.sendSse(openAiChunks("ok"), 0) });
     mocks.push(upstream);
     const profile = mockProfile({
-      requestLimits: { maxBodyBytes: 60_000, warningPercent: 70, autoCompactPercent: 85, targetPercent: 40, showNotifications: false },
+      requestLimits: { maxBodyBytes: 60_000, warningPercent: 70, autoCompactPercent: 85, targetPercent: 40, maxCompactionAttempts: 1, showNotifications: false },
     });
     configureRequestLimitRuntime(managedWith(profile));
     const base = createDirectStreamSimple("openai-completions")!;
@@ -380,10 +455,12 @@ describe("extension hooks", () => {
       { id: "a1", message: oldAssistant },
       { id: "u2", message: recentUser },
     ]);
+    const registry = fakeRegistry();
+    const persistedEntries: Array<Record<string, unknown>> = [];
     const ctx = {
       model,
-      modelRegistry: fakeRegistry(),
-      sessionManager: fakeSession(projection),
+      modelRegistry: registry,
+      sessionManager: { ...fakeSession(projection), getSessionId: () => "session-turn", getEntries: () => persistedEntries },
       signal: undefined,
       ui: { notify: () => undefined },
     };
@@ -397,8 +474,23 @@ describe("extension hooks", () => {
     );
     expect(result?.entries).toHaveLength(1);
     expect(result.entries[0]).toMatchObject({ type: "compaction", firstKeptEntryId: "a1" });
+    // Stats count the compaction only after the entry exists in the session.
+    expect(getRequestLimitStats("mock")?.compactions ?? 0).toBe(0);
+    persistedEntries.push(result.entries[0]);
+    await new Promise((resolve) => setTimeout(resolve, 5));
     expect(getRequestLimitStats("mock")?.compactions).toBe(1);
     expect(getRequestLimitStats("mock")?.attempts).toBe(1);
+    // Attempt limit stops a second compaction in the same session/model.
+    const second = await handlers.get("turn_end")!(
+      {
+        outcome: "completed",
+        entries: [],
+        context: { llmMessages: [oldUser, oldAssistant, recentUser] },
+      },
+      ctx,
+    );
+    expect(second).toBeUndefined();
+    expect(registry.calls).toBe(1);
   });
 
   it("session_before_compact returns a bounded compaction result using event branchEntries", async () => {
@@ -426,6 +518,138 @@ describe("extension hooks", () => {
     expect(result.compaction.firstKeptEntryId).toBe("a1");
     expect(result.compaction.summary).toContain("BOUNDED SUMMARY");
     expect(result.compaction.tokensBefore).toBeGreaterThan(0);
+    expect(getRequestLimitStats("mock")?.compactions ?? 0).toBe(0);
+    await handlers.get("session_compact")!(
+      { compactionEntry: { details: result.compaction.details } },
+      ctx,
+    );
+    expect(getRequestLimitStats("mock")?.compactions).toBe(1);
+  });
+
+  it("does not run paid compaction for locally-triggered byte overflow when autoCompact is off", async () => {
+    const handlers = new Map<string, (event: any, ctx: any) => any>();
+    registerRequestLimitHandlers({ on(event: string, handler: any) { handlers.set(event, handler); } } as never);
+    const upstream = await startMockUpstream({ handler: async (ctx) => ctx.sendSse(openAiChunks("ok"), 0) });
+    mocks.push(upstream);
+    configureRequestLimitRuntime(managedWith(mockProfile({
+      requestLimits: { maxBodyBytes: 500, autoCompact: false, showNotifications: false },
+    })));
+    const model = modelFor("mock");
+    model.baseUrl = upstream.baseUrl;
+    const wrapped = wrapStreamSimpleWithRequestLimits(createDirectStreamSimple("openai-completions")!, "mock");
+    const blocked = await runStream(wrapped(model, { messages: [{ role: "user", content: "x".repeat(2000), timestamp: 1 }] }, { apiKey: "sk-test", sessionId: "session-auto-off" } as never));
+    expect(blocked.error).toBeTruthy();
+    const entries: FakeEntry[] = [
+      { type: "message", id: "u1", message: { role: "user", content: [{ type: "text", text: "old" }], timestamp: 1 } },
+      { type: "message", id: "u2", message: { role: "user", content: [{ type: "text", text: "current" }], timestamp: 2 } },
+    ];
+    const registry = fakeRegistry();
+    const ctx = {
+      model,
+      modelRegistry: registry,
+      sessionManager: { ...fakeSession(undefined, entries), getSessionId: () => "session-auto-off" },
+      ui: { notify: () => undefined },
+    };
+    const result = await handlers.get("session_before_compact")!(
+      { reason: "overflow", willRetry: true, branchEntries: entries, signal: new AbortController().signal },
+      ctx,
+    );
+    expect(result).toEqual({ cancel: true });
+    expect(registry.calls).toBe(0);
+  });
+
+  it("does not cancel native threshold compaction when the byte planner has no cut", async () => {
+    const handlers = new Map<string, (event: any, ctx: any) => any>();
+    registerRequestLimitHandlers({ on(event: string, handler: any) { handlers.set(event, handler); } } as never);
+    configureRequestLimitRuntime(managedWith(mockProfile({
+      requestLimits: { maxBodyBytes: 100_000, showNotifications: false },
+    })));
+    const entries: FakeEntry[] = [
+      { type: "message", id: "u1", message: { role: "user", content: [{ type: "text", text: "x".repeat(150_000) }], timestamp: 1 } },
+    ];
+    const registry = fakeRegistry();
+    const ctx = {
+      model: modelFor(),
+      modelRegistry: registry,
+      sessionManager: fakeSession(undefined, entries),
+      ui: { notify: () => undefined },
+    };
+    const result = await handlers.get("session_before_compact")!(
+      { reason: "threshold", willRetry: false, branchEntries: entries, signal: new AbortController().signal },
+      ctx,
+    );
+    expect(result).toBeUndefined();
+    expect(registry.calls).toBe(0);
+  });
+});
+
+describe("requestLimits preservation and fallback scoping", () => {
+  it("preserves requestLimits through Endpoint Manager draft round-trip", () => {
+    const profile = mockProfile({ requestLimits: { enabled: true, maxBodyMiB: 8, targetPercent: 45, showNotifications: false } });
+    const draft = endpointDraftFromProfile(profile);
+    const roundTripped = profileFromEndpointDraft(draft);
+    expect(roundTripped.requestLimits).toMatchObject({
+      enabled: true,
+      maxBodyMiB: 8,
+      targetPercent: 45,
+      showNotifications: false,
+    });
+  });
+
+  it("does not fall back to a target when a capped primary locally rejects", async () => {
+    const primary = await startMockUpstream({ handler: async (ctx) => ctx.sendJson(503, { error: { message: "service unavailable" } }) });
+    const backup = await startMockUpstream({ handler: async (ctx) => ctx.sendSse(openAiChunks("backup"), 0) });
+    mocks.push(primary, backup);
+    configureRequestLimitRuntime({
+      version: 1,
+      profiles: {
+        primary: mockProfile({ id: "primary", requestLimits: { maxBodyBytes: 900, showNotifications: false } }),
+        backup: mockProfile({ id: "backup" }),
+      },
+    });
+    const primaryModel = modelFor("primary");
+    primaryModel.baseUrl = primary.baseUrl;
+    const backupModel = modelFor("backup");
+    backupModel.baseUrl = backup.baseUrl;
+    const primaryStream = wrapStreamSimpleWithRequestLimits(createDirectStreamSimple("openai-completions", { preserveRetries: true })!, "primary");
+    const backupStream = wrapStreamSimpleWithRequestLimits(createDirectStreamSimple("openai-completions", { preserveRetries: true })!, "backup");
+    const fallback = createFallbackStreamSimple({
+      primaryLabel: "primary",
+      primaryStream: primaryStream as never,
+      targets: [{ label: "backup/test-model", model: backupModel, streamSimple: backupStream as never }],
+    });
+    const result = await runStream(fallback(primaryModel, { messages: [{ role: "user", content: "x".repeat(3000), timestamp: 1 }] }, { apiKey: "sk-test", maxRetries: 0 } as never) as AsyncIterable<any>);
+    expect(result.error).toMatch(/request limit exceeded|request_too_large/i);
+    expect(primary.stats.totalRequests).toBe(0);
+    expect(backup.stats.totalRequests).toBe(0);
+  });
+
+  it("enforces the fallback target's own cap rather than the uncapped primary's", async () => {
+    const primary = await startMockUpstream({ handler: async (ctx) => ctx.sendJson(503, { error: { message: "service unavailable" } }) });
+    const backup = await startMockUpstream({ handler: async (ctx) => ctx.sendSse(openAiChunks("backup"), 0) });
+    mocks.push(primary, backup);
+    configureRequestLimitRuntime({
+      version: 1,
+      profiles: {
+        primary: mockProfile({ id: "primary" }),
+        backup: mockProfile({ id: "backup", requestLimits: { maxBodyBytes: 900, showNotifications: false } }),
+      },
+    });
+    const primaryModel = modelFor("primary");
+    primaryModel.baseUrl = primary.baseUrl;
+    const backupModel = modelFor("backup");
+    backupModel.baseUrl = backup.baseUrl;
+    const primaryStream = wrapStreamSimpleWithRequestLimits(createDirectStreamSimple("openai-completions", { preserveRetries: true })!, "primary");
+    const backupStream = wrapStreamSimpleWithRequestLimits(createDirectStreamSimple("openai-completions", { preserveRetries: true })!, "backup");
+    const fallback = createFallbackStreamSimple({
+      primaryLabel: "primary",
+      primaryStream: primaryStream as never,
+      targets: [{ label: "backup/test-model", model: backupModel, streamSimple: backupStream as never }],
+    });
+    const result = await runStream(fallback(primaryModel, { messages: [{ role: "user", content: "x".repeat(3000), timestamp: 1 }] }, { apiKey: "sk-test", maxRetries: 0 } as never) as AsyncIterable<any>);
+    expect(result.error).toMatch(/request limit exceeded|request_too_large/i);
+    expect(primary.stats.totalRequests).toBe(1);
+    expect(backup.stats.totalRequests).toBe(0);
   });
 });
 

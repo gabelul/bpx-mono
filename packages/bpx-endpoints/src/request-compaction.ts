@@ -364,9 +364,31 @@ export async function planByteCompaction(input: PlanByteCompactionInput): Promis
   const summaryReserve = Math.min(128 * 1024, Math.max(4096, Math.floor(maxBytes * 0.05)));
   const targetNeutralAfter = Math.max(0, targetBytes - input.calibrationOverheadBytes - summaryReserve);
 
+  // Protect the newest user message and its whole active tool exchange. Cutting
+  // inside that suffix would summarize away the request the user is working on
+  // (and turn its images into omission markers).
+  let protectedIndex = -1;
+  for (let index = entries.length - 1; index >= startIndex; index--) {
+    if (entries[index]!.messages.some((message) => isRecord(message) && message.role === "user")) {
+      protectedIndex = index;
+      break;
+    }
+  }
+  if (protectedIndex <= startIndex) {
+    return {
+      ok: false,
+      code: "no_reducible_context",
+      message: "the current user turn is the only context available; nothing older can be summarized without dropping it",
+      estimatedBefore,
+    };
+  }
+
   let chosenCut: number | undefined;
-  for (let cut = startIndex + 1; cut < entries.length; cut++) {
+  let partialCut = false;
+  let lastValidCut: number | undefined;
+  for (let cut = startIndex + 1; cut <= protectedIndex; cut++) {
     if (!validCutEntry(entries[cut]!)) continue;
+    lastValidCut = cut;
     let keptBytes = 0;
     for (let index = cut; index < entries.length; index++) keptBytes += entryMessagesBytes(entries[index]!);
     if (keptBytes <= targetNeutralAfter) {
@@ -375,13 +397,32 @@ export async function planByteCompaction(input: PlanByteCompactionInput): Promis
     }
   }
   if (chosenCut === undefined) {
+    // No cut reaches the aspirational target while keeping the current turn.
+    // Accept the most aggressive cut that still protects it if that suffix can
+    // fit the hard cap; otherwise compaction cannot solve this request.
+    chosenCut = lastValidCut;
+    partialCut = true;
+  }
+  if (chosenCut === undefined) {
     return {
       ok: false,
       code: "no_reducible_context",
-      message:
-        "the most recent conversation entry alone is too large for the compaction target; summarize or remove the current tool output/image manually",
+      message: "no safe cut point exists before the current user turn",
       estimatedBefore,
     };
+  }
+  if (partialCut) {
+    let protectedSuffixBytes = 0;
+    for (let index = chosenCut; index < entries.length; index++) protectedSuffixBytes += entryMessagesBytes(entries[index]!);
+    if (protectedSuffixBytes + input.calibrationOverheadBytes + summaryReserve >= maxBytes) {
+      return {
+        ok: false,
+        code: "no_reducible_context",
+        message:
+          "the current user turn and its tool results alone exceed the request cap; summarize or remove that output manually",
+        estimatedBefore,
+      };
+    }
   }
 
   const messagesToSummarize = entries.slice(startIndex, chosenCut).flatMap((entry) => entry.messages);
@@ -439,6 +480,22 @@ export async function planByteCompaction(input: PlanByteCompactionInput): Promis
     keptMessages += entries[index]!.messages.length;
   }
   const estimatedAfter = Math.max(0, keptNeutral + approxSummaryMessageBytes(summary) + input.calibrationOverheadBytes);
+  if (estimatedAfter >= estimatedBefore) {
+    return {
+      ok: false,
+      code: "no_reducible_context",
+      message: `compaction would not reduce the request size (${estimatedBefore} -> ${estimatedAfter} bytes)`,
+      estimatedBefore,
+    };
+  }
+  if (estimatedAfter >= maxBytes) {
+    return {
+      ok: false,
+      code: "no_reducible_context",
+      message: `compacted request would still exceed the ${maxBytes} byte cap (${estimatedAfter} bytes); the current turn is too large to fit`,
+      estimatedBefore,
+    };
+  }
   const firstKeptEntryId = entries[chosenCut]!.sourceEntry.id;
   const tokensBefore = (projection.messages as unknown[]).reduce<number>((total, message) => total + estimateTokens(message as never), 0);
   return {

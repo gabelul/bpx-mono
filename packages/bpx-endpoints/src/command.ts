@@ -267,11 +267,9 @@ async function applyProviderRegistrations(input: {
     prepared.push(...pending);
     byProfile.set(logicalProfileId, registrations.map((registration) => registration.providerId));
   }
-  issues.push(...(await applyFallbacksToPrepared({ prepared, effective: input.effective, managed: input.managed })));
-
-  // Wrap providers that actually have a request cap (profile requestLimits or
-  // per-model inputLimits.maxRequestBytes). Unrelated profiles keep Pi's
-  // default retry/transport behavior untouched.
+  // Wrap each physical transport before fallbacks are composed, so a capped
+  // primary or fallback target enforces its own profile/model limit and an
+  // uncapped peer does not inherit another provider's cap.
   for (const entry of prepared) {
     const logicalProfile = input.managed?.profiles[entry.registration.logicalProfileId];
     if (!providerHasRequestLimit(logicalProfile, entry.config)) continue;
@@ -289,6 +287,7 @@ async function applyProviderRegistrations(input: {
       };
     }
   }
+  issues.push(...(await applyFallbacksToPrepared({ prepared, effective: input.effective, managed: input.managed })));
 
   const registeredIds = new Set<string>();
   for (const entry of prepared) {

@@ -197,6 +197,7 @@ export interface EndpointDraft {
   /** Opaque round-trip fields preserved while editing unrelated form values. */
   queueCoordinator?: QueueCoordinatorConfig;
   fallback?: EndpointFallbackConfig;
+  requestLimits?: RequestLimitsConfig;
 }
 
 export interface EndpointManagerData {
