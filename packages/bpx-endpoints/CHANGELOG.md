@@ -26,6 +26,18 @@
 
 - **Coordinator timeout and persistence behavior.** Removed the fixed 15-second response-header deadline from inference proxy requests: health checks and TCP/TLS connection setup remain time-bounded, while queued requests honor their queue and upstream timeout budgets (covered by a TLS test that holds the active slot past 15 seconds). Failed `statsFile` writes are logged with only the error name/code, periodic writes skip unchanged group stats, and a failed forced write makes `POST /v1/admin/reset-stats` return `500 stats_persist_failed` instead of claiming persistence.
 
+## [0.6.0](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.5.0...bpx-endpoints-v0.6.0) (2026-12-19)
+
+
+### Features
+
+* **endpoints:** enforce request limits and proactive compaction ([5d2c7bd](https://github.com/gabelul/bpx-mono/commit/5d2c7bdfecea6307983e1cc318d67239c38db86c))
+
+
+### Bug Fixes
+
+* **endpoints:** harden request-limit compaction and fallback scoping ([bb1b067](https://github.com/gabelul/bpx-mono/commit/bb1b067a4294236f76a9b9877e5079298f1d37d0))
+
 ## [0.5.0](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.4.0...bpx-endpoints-v0.5.0) (2026-12-19)
 
 
