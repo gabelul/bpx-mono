@@ -2,6 +2,7 @@
 
 // src/scheduler/daemon.ts
 import { chmod, mkdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { appendFileSync } from "node:fs";
 import { closeSync, openSync, writeSync } from "node:fs";
 import { createServer } from "node:http";
 import { request as httpRequest2 } from "node:http";
@@ -878,8 +879,13 @@ function touch() {
   lastActivity = Date.now();
 }
 function log(message) {
-  process.stderr.write(`[bpx-scheduler ${(/* @__PURE__ */ new Date()).toISOString()}] ${message}
-`);
+  const line = `[bpx-scheduler ${(/* @__PURE__ */ new Date()).toISOString()}] ${message}
+`;
+  try {
+    appendFileSync(PATHS.log, line, { encoding: "utf8", mode: 384 });
+  } catch {
+  }
+  process.stderr.write(line);
 }
 async function main() {
   process.umask(63);

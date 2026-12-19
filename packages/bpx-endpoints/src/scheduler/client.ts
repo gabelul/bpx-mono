@@ -119,32 +119,32 @@ async function spawnDaemon(paths: SchedulerPaths, idleTimeoutMs: number): Promis
 	const source = fileURLToPath(new URL("./daemon.ts", import.meta.url));
 	const daemonEntry = existsSync(bundled) ? bundled : source;
 	const executable = resolveNodeExecutable();
+	// Create the log file with owner-only permissions here; the daemon appends
+	// its own diagnostics so startup works without passing inherited stdio
+	// handles (which behave differently on Windows).
 	const logFd = openSync(paths.log, "a", 0o600);
-	try {
-		await new Promise<void>((resolve, reject) => {
-			const child = spawn(executable, [daemonEntry], {
-				detached: true,
-				stdio: ["ignore", logFd, logFd],
-				env: {
-					...process.env,
-					BPX_SCHEDULER_RUNTIME_DIR: paths.dir,
-					BPX_SCHEDULER_IDLE_MS: process.env.BPX_SCHEDULER_IDLE_MS ?? String(Math.max(1000, Math.floor(idleTimeoutMs))),
-				},
-			});
-			child.once("error", (error) => {
-				const hint = process.env.BPX_SCHEDULER_NODE
-					? `BPX_SCHEDULER_NODE=${JSON.stringify(process.env.BPX_SCHEDULER_NODE)} is not executable`
-					: "install Node.js 22.19+ on PATH or set BPX_SCHEDULER_NODE to its binary";
-				reject(new Error(`bpx-endpoints scheduler cannot spawn Node executable ${JSON.stringify(executable)}: ${error.message}. Fix: ${hint}.`));
-			});
-			child.once("spawn", () => {
-				child.unref();
-				resolve();
-			});
+	closeSync(logFd);
+	await new Promise<void>((resolve, reject) => {
+		const child = spawn(executable, [daemonEntry], {
+			detached: true,
+			stdio: "ignore",
+			env: {
+				...process.env,
+				BPX_SCHEDULER_RUNTIME_DIR: paths.dir,
+				BPX_SCHEDULER_IDLE_MS: process.env.BPX_SCHEDULER_IDLE_MS ?? String(Math.max(1000, Math.floor(idleTimeoutMs))),
+			},
 		});
-	} finally {
-		closeSync(logFd);
-	}
+		child.once("error", (error) => {
+			const hint = process.env.BPX_SCHEDULER_NODE
+				? `BPX_SCHEDULER_NODE=${JSON.stringify(process.env.BPX_SCHEDULER_NODE)} is not executable`
+				: "install Node.js 22.19+ on PATH or set BPX_SCHEDULER_NODE to its binary";
+			reject(new Error(`bpx-endpoints scheduler cannot spawn Node executable ${JSON.stringify(executable)}: ${error.message}. Fix: ${hint}.`));
+		});
+		child.once("spawn", () => {
+			child.unref();
+			resolve();
+		});
+	});
 }
 
 function resolveNodeExecutable(): string {
@@ -160,7 +160,13 @@ async function waitForDaemon(paths: SchedulerPaths): Promise<DaemonStateFile> {
 		if (state) return state;
 		await sleep(50);
 	}
-	throw new Error(`bpx-endpoints scheduler daemon did not start within ${DAEMON_START_TIMEOUT_MS}ms (see ${paths.log})`);
+	let tail = "";
+	try {
+		tail = (await readFile(paths.log, "utf8")).trim().split(/\r?\n/).slice(-4).join(" | ");
+	} catch {
+		// log absent or unreadable
+	}
+	throw new Error(`bpx-endpoints scheduler daemon did not start within ${DAEMON_START_TIMEOUT_MS}ms (see ${paths.log})${tail ? `: ${tail}` : " (log is empty)"}`);
 }
 
 async function acquireSpawnLock(paths: SchedulerPaths): Promise<boolean> {

@@ -17,6 +17,7 @@
  */
 
 import { chmod, mkdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { appendFileSync } from "node:fs";
 import { closeSync, openSync, writeSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { request as httpRequest } from "node:http";
@@ -106,8 +107,16 @@ function touch(): void {
 }
 
 function log(message: string): void {
-	// Diagnostics are intentionally terse and credential-free.
-	process.stderr.write(`[bpx-scheduler ${new Date().toISOString()}] ${message}\n`);
+	// Diagnostics are intentionally terse and credential-free. The daemon
+	// writes its own log file (append mode) so startup errors are captured even
+	// when spawned detached without inherited stdio handles.
+	const line = `[bpx-scheduler ${new Date().toISOString()}] ${message}\n`;
+	try {
+		appendFileSync(PATHS.log, line, { encoding: "utf8", mode: 0o600 });
+	} catch {
+		// best effort
+	}
+	process.stderr.write(line);
 }
 
 async function main(): Promise<void> {
