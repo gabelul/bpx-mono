@@ -1,7 +1,7 @@
 {
   "name": "@booplex/bpx-endpoints",
   "version": "0.3.1",
-  "description": "Pi extension. Manage model endpoints — discovery, metadata sources, generated config, and a Pi-native TUI — through one /endpoints command.",
+  "description": "Pi extension. Manage model endpoints \u2014 discovery, metadata sources, generated config, and a Pi-native TUI \u2014 through one /endpoints command.",
   "keywords": [
     "pi-package",
     "pi-extension",
@@ -28,9 +28,9 @@
   },
   "scripts": {
     "test": "vitest run",
-    "build:daemon": "esbuild src/scheduler/daemon.ts --bundle --platform=node --format=esm --target=node22 --outfile=src/scheduler/daemon.mjs --banner:js='// Generated from src/scheduler/daemon.ts — rebuild with npm run build:daemon (esbuild). Do not edit by hand.'",
+    "build:daemon": "node scripts/build-daemon.mjs",
     "smoke:pack": "node scripts/smoke-pack.mjs",
-    "build:coordinator": "esbuild src/coordinator/server.ts --bundle --platform=node --format=esm --target=node22 --outfile=src/coordinator/coordinator.mjs --banner:js='#!/usr/bin/env node\n// Generated from src/coordinator/server.ts — rebuild with npm run build:coordinator (esbuild). Do not edit by hand.'"
+    "build:coordinator": "node scripts/build-coordinator.mjs"
   },
   "dependencies": {
     "@juicesharp/rpiv-config": "^1.20.0"
