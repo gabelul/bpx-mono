@@ -178,9 +178,14 @@ async function acquireSpawnLock(paths: SchedulerPaths): Promise<boolean> {
 			closeSync(fd);
 			return true;
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			const code = (error as NodeJS.ErrnoException).code;
+			// On Windows an existing file held by another process can surface as
+			// EPERM/EACCES instead of EEXIST. Treat those as lock contention too.
+			const contention = code === "EEXIST" || (process.platform === "win32" && (code === "EPERM" || code === "EACCES"));
+			if (!contention) throw error;
 			if (await spawnLockStale(paths.spawnLock)) {
 				await unlink(paths.spawnLock).catch(() => undefined);
+				await sleep(25);
 				continue;
 			}
 			if (Date.now() >= deadline) return false;
@@ -774,14 +779,26 @@ export class SchedulerRuntime {
 export async function stopDaemon(paths: SchedulerPaths = getSchedulerPaths()): Promise<boolean> {
 	const state = await getLiveDaemonState(paths);
 	if (!state) return false;
+	// Ask the daemon to shut down gracefully first so stats flush and runtime
+	// files cleanup happen even on Windows, where process.kill cannot deliver
+	// SIGTERM to a Node signal handler.
 	try {
-		process.kill(state.pid, "SIGTERM");
+		await daemonHttpRequest(state, "POST", "/v1/commands/shutdown", { body: "{}", timeoutMs: 1500 });
 	} catch {
-		return true;
+		// fall back to signals below
 	}
 	const deadline = Date.now() + 3000;
+	let signaled = false;
 	while (Date.now() < deadline) {
 		if (!isProcessAlive(state.pid)) return true;
+		if (!signaled && Date.now() >= deadline - 2000) {
+			signaled = true;
+			try {
+				process.kill(state.pid, "SIGTERM");
+			} catch {
+				return true;
+			}
+		}
 		await sleep(50);
 	}
 	return !isProcessAlive(state.pid);

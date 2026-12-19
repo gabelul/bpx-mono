@@ -11,7 +11,7 @@ import { startMockUpstream, type MockUpstream } from "./helpers/mock-upstream.js
 const here = dirname(fileURLToPath(import.meta.url));
 const packageDir = join(here, "..");
 const repoRoot = join(here, "..", "..", "..");
-const piBin = join(repoRoot, "node_modules", ".bin", "pi");
+const piCli = join(repoRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
 const extensionEntry = join(packageDir, "index.ts");
 
 const dirs: string[] = [];
@@ -108,8 +108,9 @@ function writeAgentFixture(agentDir: string, upstreamBaseUrl: string): void {
 function runPi(agentDir: string): Promise<{ code: number | null; stdout: string; stderr: string }> {
 	return new Promise((resolve) => {
 		const child = spawn(
-			piBin,
+			process.execPath,
 			[
+				piCli,
 				"-p",
 				"Say hi",
 				"--provider",
@@ -134,14 +135,21 @@ function runPi(agentDir: string): Promise<{ code: number | null; stdout: string;
 		);
 		let stdout = "";
 		let stderr = "";
+		let settled = false;
+		const finish = (code: number | null, extraError = "") => {
+			if (settled) return;
+			settled = true;
+			resolve({ code, stdout, stderr: extraError ? `${stderr}\n${extraError}` : stderr });
+		};
 		child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
 		child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
-		child.once("close", (code) => resolve({ code, stdout, stderr }));
+		child.once("error", (error) => finish(null, error.message));
+		child.once("close", (code) => finish(code));
 	});
 }
 
 describe("real Pi process integration", () => {
-	it.skipIf(!existsSync(piBin))("three independent Pi processes share one concurrency slot through the extension", async () => {
+	it.skipIf(!existsSync(piCli))("three independent Pi processes share one concurrency slot through the extension", async () => {
 		const upstream = await startMockUpstream({
 			hardLimit: 1,
 			handler: async (ctx) => {

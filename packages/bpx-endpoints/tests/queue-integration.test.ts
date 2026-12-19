@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { attachQueueToProvider } from "../src/queue-runtime.js";
 import { SchedulerRuntime, stopDaemon, stopDaemonForTests, type ClientRouteSpec } from "../src/scheduler/client.js";
 import type { SchedulerQueuePolicy } from "../src/scheduler/protocol.js";
-import { getLiveDaemonState, getSchedulerPaths, readDaemonState } from "../src/scheduler/state.js";
+import { getLiveDaemonState, getSchedulerPaths, readDaemonState, verifyDaemonIdentity } from "../src/scheduler/state.js";
 import type { EndpointProfile, ProviderConfig } from "../src/types.js";
 import { deferred, sleep, startMockUpstream, type MockUpstream } from "./helpers/mock-upstream.js";
 
@@ -751,22 +751,57 @@ describe("cross-process queue integration", () => {
 		try {
 			unlinkSync(staleSocket);
 		} catch {
-			// already gone
+			// already gone (Windows named pipes are not filesystem entries)
 		}
 		await new Promise<void>((resolve, reject) => {
-			fake.once("error", reject);
-			fake.listen(staleSocket, () => resolve());
+			const tryListen = (attemptsLeft: number) => {
+				const onError = (error: NodeJS.ErrnoException) => {
+					if (attemptsLeft > 0 && (error.code === "EADDRINUSE" || error.code === "EPERM" || error.code === "EACCES")) {
+						setTimeout(() => tryListen(attemptsLeft - 1), 50);
+						return;
+					}
+					reject(error);
+				};
+				fake.once("error", onError);
+				fake.listen(staleSocket, () => {
+					fake.removeListener("error", onError);
+					resolve();
+				});
+			};
+			tryListen(60);
 		});
 		try {
-			const recovered = await requestThrough(runtime, `${upstream.baseUrl}/chat/completions`, {
-				headers: { authorization: "Bearer sk-stale-port-sentinel" },
-			});
-			expect(recovered.status).toBe(200);
+			if (process.platform === "win32") {
+				// A named pipe cannot be unlinked and rebound by a fresh daemon while
+				// the fake listener still owns the name. Prove the HMAC identity check
+				// rejects it without sending credentials, then close the fake and let
+				// the replacement daemon bind the freed pipe.
+				expect(await verifyDaemonIdentity(stale!, 1200)).toBe(false);
+				expect(fakeRequests.some((request) => request.url === "/v1/challenge")).toBe(true);
+				expect(fakeRequests.every((request) => !request.headers.authorization && !request.headers["x-bpx-scheduler-token"])).toBe(true);
+			}
+			if (process.platform === "win32") {
+				await new Promise<void>((resolve) => fake.close(() => resolve()));
+				await sleep(50);
+				const recovered = await requestThrough(runtime, `${upstream.baseUrl}/chat/completions`, {
+					headers: { authorization: "Bearer sk-stale-port-sentinel" },
+				});
+				expect(recovered.status).toBe(200);
+			} else {
+				try {
+					const recovered = await requestThrough(runtime, `${upstream.baseUrl}/chat/completions`, {
+						headers: { authorization: "Bearer sk-stale-port-sentinel" },
+					});
+					expect(recovered.status).toBe(200);
+				} finally {
+					await new Promise<void>((resolve) => fake.close(() => resolve()));
+				}
+				expect(fakeRequests.some((request) => request.url === "/v1/challenge")).toBe(true);
+				expect(fakeRequests.every((request) => !request.headers.authorization && !request.headers["x-bpx-scheduler-token"])).toBe(true);
+			}
 		} finally {
-			await new Promise<void>((resolve) => fake.close(() => resolve()));
+			if (fake.listening) await new Promise<void>((resolve) => fake.close(() => resolve()));
 		}
-		expect(fakeRequests.some((request) => request.url === "/v1/challenge")).toBe(true);
-		expect(fakeRequests.every((request) => !request.headers.authorization && !request.headers["x-bpx-scheduler-token"])).toBe(true);
 		const fresh = await getLiveDaemonState(paths);
 		expect(fresh?.pid).not.toBe(stale?.pid);
 	}, 20_000);

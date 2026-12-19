@@ -204,7 +204,9 @@ async function acquireDaemonLock(): Promise<boolean> {
 			closeSync(fd);
 			return true;
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			const code = (error as NodeJS.ErrnoException).code;
+			const contention = code === "EEXIST" || (process.platform === "win32" && (code === "EPERM" || code === "EACCES"));
+			if (!contention) throw error;
 			let ownerPid: number | undefined;
 			let age = 0;
 			let readable = false;
@@ -227,6 +229,7 @@ async function acquireDaemonLock(): Promise<boolean> {
 			const stale = readable && ownerPid !== undefined ? !isProcessAlive(ownerPid) : age > LOCK_STALE_MS;
 			if (stale) {
 				await unlink(PATHS.lock).catch(() => undefined);
+				await sleep(25);
 				continue;
 			}
 			if (Date.now() >= deadline) return false;

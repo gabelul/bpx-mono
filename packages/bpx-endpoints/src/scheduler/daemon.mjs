@@ -961,7 +961,9 @@ async function acquireDaemonLock() {
       closeSync(fd);
       return true;
     } catch (error) {
-      if (error.code !== "EEXIST") throw error;
+      const code = error.code;
+      const contention = code === "EEXIST" || process.platform === "win32" && (code === "EPERM" || code === "EACCES");
+      if (!contention) throw error;
       let ownerPid;
       let age = 0;
       let readable = false;
@@ -981,6 +983,7 @@ async function acquireDaemonLock() {
       const stale = readable && ownerPid !== void 0 ? !isProcessAlive(ownerPid) : age > LOCK_STALE_MS;
       if (stale) {
         await unlink(PATHS.lock).catch(() => void 0);
+        await sleep(25);
         continue;
       }
       if (Date.now() >= deadline) return false;
