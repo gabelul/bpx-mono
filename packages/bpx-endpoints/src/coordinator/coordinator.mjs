@@ -352,7 +352,8 @@ var SchedulerEngine = class {
       groupId: route.groupId,
       upstreamOrigin: route.upstreamOrigin,
       basePath: route.basePath,
-      endpointApi: route.registration.endpointApi
+      endpointApi: route.registration.endpointApi,
+      ...route.registration.maxRequestBodyBytes !== void 0 ? { maxRequestBodyBytes: route.registration.maxRequestBodyBytes } : {}
     };
   }
   admit(routeId, meta, hooks) {
