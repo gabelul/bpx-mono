@@ -23,7 +23,7 @@ export interface ConfigPaths {
 const LEGACY_STATE_DIR = "custom-provider";
 const STATE_FILES = ["config.json", "cache.json", "models.generated.json", "models.custom.json"] as const;
 
-export function getConfigPaths(agentDir = join(homedir(), ".pi", "agent")): ConfigPaths {
+export function getConfigPaths(agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent")): ConfigPaths {
   const dir = join(agentDir, "bpx-endpoints");
   return {
     dir,

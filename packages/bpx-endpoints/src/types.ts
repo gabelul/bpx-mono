@@ -68,6 +68,43 @@ export interface DiscoveryConfig {
   modelIds?: string[];
 }
 
+export type QueueStrategy = "fifo" | "round-robin";
+
+export interface QueueCoordinatorConfig {
+  /** Coordinator base URL (https required except loopback). */
+  url: string;
+  /** Admin-defined route id this profile maps to. */
+  routeId: string;
+  /** Client token, supporting $VAR / !command resolution at use time. */
+  token: string;
+  /** Optional PEM CA file for a private/self-signed TLS certificate. */
+  caFile?: string;
+}
+
+export interface EndpointQueueConfig {
+  enabled: boolean;
+  maxConcurrent: number;
+  maxQueueSize: number;
+  queueTimeoutMs: number;
+  strategy: QueueStrategy;
+  concurrencyGroup?: string;
+  retryOnBusy: boolean;
+  maxRetries: number;
+  retryDelayMs: number;
+  /** Optional remote coordinator; server owns routes, limits and upstream connections. */
+  coordinator?: QueueCoordinatorConfig;
+}
+
+export interface FallbackTarget {
+  provider: string;
+  model: string;
+}
+
+export interface EndpointFallbackConfig {
+  enabled: boolean;
+  targets: FallbackTarget[];
+}
+
 export interface EndpointProfile {
   id: string;
   enabled: boolean;
@@ -82,6 +119,10 @@ export interface EndpointProfile {
   modelOverrides?: Record<string, Partial<ModelConfig>>;
   /** Manual reasoning_effort values the endpoint accepts; wins over probe results. */
   reasoningEfforts?: string[];
+  /** Optional cross-process request concurrency and queue settings. */
+  queue?: EndpointQueueConfig;
+  /** Optional explicit ordered provider/model fallback targets. */
+  fallback?: EndpointFallbackConfig;
 }
 
 export type EndpointAuthMode = "none" | "environment" | "literal" | "command";
@@ -103,6 +144,19 @@ export interface EndpointDraft {
   reasoningEfforts: string;
   modelIds: string;
   headersJson: string;
+  queueConfigured: boolean;
+  queueEnabled: boolean;
+  queueMaxConcurrent: string;
+  queueMaxQueueSize: string;
+  queueTimeoutMs: string;
+  queueStrategy: string;
+  queueConcurrencyGroup: string;
+  queueRetryOnBusy: boolean;
+  queueMaxRetries: string;
+  queueRetryDelayMs: string;
+  /** Opaque round-trip fields preserved while editing unrelated form values. */
+  queueCoordinator?: QueueCoordinatorConfig;
+  fallback?: EndpointFallbackConfig;
 }
 
 export interface EndpointManagerData {
@@ -130,6 +184,8 @@ export interface EndpointManagerOperations {
   sendTestMessage(profileId: string, modelId: string, signal: AbortSignal): Promise<TestMessageResult | undefined>;
   probeReasoning(profileId: string, modelId: string | undefined, signal: AbortSignal): Promise<EndpointManagerData>;
   toggleProfileEnabled(profileId: string): Promise<EndpointManagerData>;
+  /** Live scheduler snapshot for the endpoint list; undefined when no daemon is running. */
+  queueStatus?: () => Promise<import("./scheduler/protocol.js").SchedulerStatus | undefined>;
 }
 
 export interface ManagedConfig {
@@ -139,6 +195,8 @@ export interface ManagedConfig {
   settings?: {
     staleReminder?: boolean;
     staleReminderDays?: number;
+    /** Scheduler daemon inactivity timeout in milliseconds (default 5 minutes). */
+    schedulerIdleTimeoutMs?: number;
   };
 }
 

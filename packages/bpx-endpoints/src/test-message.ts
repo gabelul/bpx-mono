@@ -1,5 +1,6 @@
-import type { Api, AssistantMessageEvent, Context, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessageEvent, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { apiKeySourceDescription, resolveApiKey, resolveProfileBaseUrl } from "./refresh.js";
+import { runWithQueuedFetch } from "./queue-fetch-scope.js";
 import { extractSupportedEfforts } from "./reasoning.js";
 import { KNOWN_APIS, type CachedProfile, type KnownApi, type EndpointProfile, type TestMessageResult } from "./types.js";
 
@@ -32,6 +33,10 @@ export async function confirmAndTestProfileModel(input: {
   model?: Model<Api>;
   streamLoader?: StreamLoader;
   timeoutMs?: number;
+  /** Queued fetch for enabled proxy queue profiles; keeps test messages inside the endpoint budget. */
+  fetch?: typeof globalThis.fetch;
+  /** Queued stream hook for lease-mode transports (WebSocket / AWS SDK) that cannot use fetch injection. */
+  streamSimple?: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => AssistantMessageEventStream;
 }): Promise<TestMessageResult> {
   const confirmed = await input.confirm("Send test message?", COST_WARNING);
   if (!confirmed) return { status: "cancelled" };
@@ -42,7 +47,7 @@ export async function confirmAndTestProfileModel(input: {
     if (!isKnownApi(input.profile.api)) throw new Error(`Unsupported API protocol ${input.profile.api}.`);
     const apiKey = (await resolveApiKey(input.profile.apiKey, input.profile.id)) ?? "unused";
     const headers = await resolveProfileHeaders(input.profile);
-    const stream = await (input.streamLoader ?? loadStreamSimple)(input.profile.api);
+    const stream = input.streamSimple ?? (await (input.streamLoader ?? loadStreamSimple)(input.profile.api));
     const model = input.model ?? (await buildTestModel(input.profile, input.cachedModel));
     const context: Context = {
       messages: [{ role: "user", content: TEST_MESSAGE_PROMPT, timestamp: Date.now() }],
@@ -50,7 +55,13 @@ export async function confirmAndTestProfileModel(input: {
     const signal = combineSignals(input.signal, AbortSignal.timeout(timeoutMs));
     let reply = "";
     let eventCount = 0;
-    for await (const event of stream(model, context, { apiKey, headers, signal, maxTokens: TEST_MAX_TOKENS })) {
+    const streamOptions = { apiKey, headers, signal, maxTokens: TEST_MAX_TOKENS, ...(input.fetch ? { fetch: input.fetch } : {}) } as SimpleStreamOptions;
+    const events = input.streamSimple
+      ? stream(model, context, streamOptions)
+      : input.fetch
+        ? runWithQueuedFetch(input.fetch, () => stream(model, context, streamOptions))
+        : stream(model, context, streamOptions);
+    for await (const event of events) {
       eventCount += 1;
       if (event.type === "text_delta") reply += event.delta;
       if (event.type === "error") throw new Error(event.error.errorMessage ?? "The provider returned an error response.");

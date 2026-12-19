@@ -1,0 +1,126 @@
+/**
+ * HTTP 429 classification. The scheduler only requeues errors that look
+ * transient; quota, billing and auth failures pass straight through to the
+ * client so the queue never hides them.
+ */
+
+export type RateLimitClass = "concurrency_busy" | "rate_limit" | "tpm_limit" | "quota" | "billing" | "auth" | "unknown";
+
+export interface RateLimitClassification {
+	kind: RateLimitClass;
+	retryable: boolean;
+	detail: string;
+}
+
+const CONCURRENCY_PATTERNS: RegExp[] = [
+	/stream\s+is\s+busy/i,
+	/busy\s+with\s+another\s+request/i,
+	/too\s+many\s+concurrent/i,
+	/concurrent\s+(?:stream|request|inference)/i,
+	/max(?:imum)?\s+(?:concurrent|parallel)\s+(?:streams?|requests?)/i,
+	/another\s+request\s+is\s+(?:already\s+)?(?:using|active|running)/i,
+	/stream\s+limit\s+reached/i,
+];
+
+const QUOTA_PATTERNS: RegExp[] = [
+	/quota/i,
+	/insufficient_quota/i,
+	/daily\s+(?:limit|quota|allowance|cap)/i,
+	/weekly\s+(?:limit|quota|allowance|cap)/i,
+	/monthly\s+(?:limit|quota|allowance|cap)/i,
+	/usage\s+limit/i,
+	/out\s+of\s+(?:budget|credit|credits|tokens)/i,
+	/(?:daily|weekly|monthly)\s+.*(?:reached|exceeded)/i,
+	/allowance\s+reached/i,
+	/plan\s+(?:limit|quota)/i,
+	/subscription/i,
+];
+
+const BILLING_PATTERNS: RegExp[] = [
+	/billing/i,
+	/payment/i,
+	/credit\s+balance/i,
+	/insufficient\s+(?:funds|balance|credit)/i,
+	/account\s+(?:is\s+)?(?:suspended|disabled)/i,
+	/add\s+(?:a\s+)?payment/i,
+];
+
+const AUTH_PATTERNS: RegExp[] = [/invalid\s+api\s+key/i, /unauthorized/i, /authentication/i, /forbidden/i, /api[ _-]?key.*(?:invalid|expired|missing)/i];
+
+const TPM_PATTERNS: RegExp[] = [/tokens?\s+per\s+min/i, /\btpm\b/i, /token\s+rate/i, /requests?\s+per\s+min/i, /\brpm\b/i];
+
+const RATE_PATTERNS: RegExp[] = [/rate[ _-]?limit/i, /too\s+many\s+requests/i, /slow\s+down/i, /try\s+again\s+later/i];
+
+function compactBody(body: string): string {
+	// Prefer a JSON error/message field when the upstream sent JSON; fall back to
+	// a whitespace-collapsed prefix. Never echo huge bodies into diagnostics.
+	const trimmed = body.trim();
+	if (trimmed.startsWith("{")) {
+		try {
+			const parsed = JSON.parse(trimmed) as unknown;
+			if (parsed && typeof parsed === "object") {
+				const record = parsed as Record<string, unknown>;
+				const candidates = [record.message, record.error, (record.error as Record<string, unknown> | undefined)?.message];
+				for (const candidate of candidates) {
+					if (typeof candidate === "string" && candidate.trim()) return candidate.trim().slice(0, 200);
+				}
+			}
+		} catch {
+			// not JSON — fall through
+		}
+	}
+	return trimmed.replace(/\s+/g, " ").slice(0, 200);
+}
+
+/** Parse Retry-After (seconds or HTTP date) and retry-after-ms into a millisecond delay. */
+export function parseRetryAfterMs(headers: Record<string, string | string[] | undefined>, now = Date.now()): number | undefined {
+	const retryAfterMs = firstHeader(headers["retry-after-ms"]);
+	if (retryAfterMs) {
+		const value = Number.parseFloat(retryAfterMs);
+		if (Number.isFinite(value) && value >= 0) return Math.ceil(value);
+	}
+	const retryAfter = firstHeader(headers["retry-after"]);
+	if (!retryAfter) return undefined;
+	const numeric = Number.parseFloat(retryAfter);
+	if (Number.isFinite(numeric) && numeric >= 0) return Math.ceil(numeric * 1000);
+	const date = Date.parse(retryAfter);
+	if (Number.isFinite(date)) return Math.max(0, date - now);
+	return undefined;
+}
+
+function firstHeader(value: string | string[] | undefined): string | undefined {
+	if (Array.isArray(value)) return value[0];
+	return value;
+}
+
+/**
+ * Classify a 429 response body + headers.
+ * The order matters: quota/billing text wins over generic "rate limit" wording
+ * so a monthly quota message is never requeued as a transient throttle.
+ */
+export function classifyRateLimit(body: string, headers: Record<string, string | string[] | undefined> = {}): RateLimitClassification {
+	const detail = compactBody(body);
+	const haystack = `${detail} ${typeof headers["x-ratelimit-remaining"] === "string" ? headers["x-ratelimit-remaining"] : ""}`;
+	for (const pattern of BILLING_PATTERNS) {
+		if (pattern.test(haystack)) return { kind: "billing", retryable: false, detail };
+	}
+	for (const pattern of QUOTA_PATTERNS) {
+		if (pattern.test(haystack)) return { kind: "quota", retryable: false, detail };
+	}
+	for (const pattern of AUTH_PATTERNS) {
+		if (pattern.test(haystack)) return { kind: "auth", retryable: false, detail };
+	}
+	for (const pattern of CONCURRENCY_PATTERNS) {
+		if (pattern.test(haystack)) return { kind: "concurrency_busy", retryable: true, detail };
+	}
+	for (const pattern of TPM_PATTERNS) {
+		if (pattern.test(haystack)) return { kind: "tpm_limit", retryable: true, detail };
+	}
+	for (const pattern of RATE_PATTERNS) {
+		if (pattern.test(haystack)) return { kind: "rate_limit", retryable: true, detail };
+	}
+	// An unknown 429 is only treated as transient when the provider asks us to
+	// retry with a delay; otherwise pass it through and let Pi's own policy decide.
+	const retryable = parseRetryAfterMs(headers) !== undefined;
+	return { kind: "unknown", retryable, detail };
+}

@@ -367,6 +367,7 @@ async function maybeProbeReasoning(input: {
   profile: EndpointProfile;
   models: CachedProfile["models"];
   fetcher?: Fetcher;
+  probeFetcher?: Fetcher;
   now?: () => Date;
   previousReasoning?: unknown;
   force?: boolean;
@@ -380,7 +381,7 @@ async function maybeProbeReasoning(input: {
     .filter((model) => model.available && (model.candidates[0]?.model.reasoning ?? false))
     // A per-model override can route this model over a different API: probing
     // it with the profile-API payload would attach wrong-API evidence to it.
-    .filter((model) => (model.candidates[0]?.model.api ?? profile.api) === profile.api)
+    .filter((model) => (profile.modelOverrides?.[model.id]?.api ?? model.candidates[0]?.model.api ?? profile.api) === profile.api)
     .map((model) => model.id)
     .sort();
   if (reasoningModels.length === 0) return {};
@@ -420,7 +421,7 @@ async function maybeProbeReasoning(input: {
   const warnings: string[] = [];
   for (const modelId of toProbe) {
     try {
-      results[modelId] = await probeReasoningEfforts({ profile, modelId, fetcher: input.fetcher, now: input.now });
+      results[modelId] = await probeReasoningEfforts({ profile, modelId, fetcher: input.probeFetcher ?? input.fetcher, now: input.now });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       results[modelId] = { probedAt: (input.now ?? (() => new Date()))().toISOString(), modelId, accepted: [], rejected: [], error: message };
@@ -438,6 +439,8 @@ export async function refreshProfileCache(input: {
   runtime: RuntimeCapabilities;
   modelsDevModels: ModelsDevRecord[];
   fetcher?: Fetcher;
+  /** Fetcher for POST inference probes; must be queued when the profile has queueing enabled. */
+  probeFetcher?: Fetcher;
   discoveryResult?: EndpointDiscoveryResult;
   previous?: CachedProfile;
   now?: () => Date;
@@ -480,7 +483,15 @@ export async function refreshProfileCache(input: {
       ];
     }
   }
-  const reasoning = await maybeProbeReasoning({ profile: input.profile, models, fetcher: input.fetcher, now: input.now, previousReasoning: input.previous?.reasoning, force: input.forceReasoning });
+  const reasoning = await maybeProbeReasoning({
+    profile: input.profile,
+    models,
+    fetcher: input.fetcher,
+    probeFetcher: input.probeFetcher,
+    now: input.now,
+    previousReasoning: input.previous?.reasoning,
+    force: input.forceReasoning,
+  });
   if (reasoning.warning) warnings.push(reasoning.warning);
   return {
     refreshedAt: (input.now ?? (() => new Date()))().toISOString(),

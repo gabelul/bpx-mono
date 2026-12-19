@@ -1,7 +1,9 @@
 import { Input, Key, matchesKey, truncateToWidth, visibleWidth, type Component, type Focusable, type TUI } from "@earendil-works/pi-tui";
 import { supportsEffortPolicy } from "./reasoning.js";
 import { normalizeProfile } from "./config.js";
+import { effectiveEndpointQueueConfig, queueTransportDiagnostic } from "./queue-config.js";
 import { ModelManagerOverlay, boxBottom, boxTop, frameLine, plainOverlayTheme, type ModelOverlayChanges, type ModelOverlayState, type OverlayTheme } from "./tui.js";
+import type { SchedulerStatus } from "./scheduler/protocol.js";
 import type {
   EndpointDiscoveryResult,
   ManagedConfig,
@@ -14,10 +16,13 @@ import type {
 
 type SessionView = "list" | "form" | "models" | "completion";
 type FormMode = "add" | "edit";
-type FormSubView = "fields" | "protocol" | "auth" | "discovery";
-type FormField = "name" | "id" | "api" | "baseUrl" | "auth" | "discovery" | "modelsPath" | "modelsUrl" | "probe" | "reasoningProbe" | "reasoningEfforts" | "modelIds" | "headers" | "enabled";
+type FormSubView = "fields" | "protocol" | "auth" | "discovery" | "queue" | "queueStrategy";
+type FormField = "name" | "id" | "api" | "baseUrl" | "auth" | "discovery" | "modelsPath" | "modelsUrl" | "probe" | "reasoningProbe" | "reasoningEfforts" | "modelIds" | "headers" | "queue" | "enabled";
+type QueueField = "enabled" | "maxConcurrent" | "maxQueueSize" | "queueTimeoutMs" | "strategy" | "concurrencyGroup" | "retryOnBusy" | "maxRetries" | "retryDelayMs";
 
-const FORM_FIELDS: FormField[] = ["name", "id", "api", "baseUrl", "auth", "discovery", "modelsPath", "modelsUrl", "probe", "reasoningProbe", "reasoningEfforts", "modelIds", "headers", "enabled"];
+const FORM_FIELDS: FormField[] = ["name", "id", "api", "baseUrl", "auth", "discovery", "modelsPath", "modelsUrl", "probe", "reasoningProbe", "reasoningEfforts", "modelIds", "headers", "queue", "enabled"];
+const QUEUE_FIELDS: QueueField[] = ["enabled", "maxConcurrent", "maxQueueSize", "queueTimeoutMs", "strategy", "concurrencyGroup", "retryOnBusy", "maxRetries", "retryDelayMs"];
+const QUEUE_STRATEGIES = ["fifo", "round-robin"] as const;
 const AUTH_MODES: EndpointAuthMode[] = ["none", "environment", "literal", "command"];
 
 interface CompletionState {
@@ -34,6 +39,7 @@ export function nextEndpointId(config: ManagedConfig): string {
 
 export function endpointDraftFromProfile(profile: EndpointProfile): EndpointDraft {
   const auth = describeAuth(profile.apiKey);
+  const queue = effectiveEndpointQueueConfig(profile);
   return {
     originalId: profile.id,
     id: profile.id,
@@ -51,6 +57,18 @@ export function endpointDraftFromProfile(profile: EndpointProfile): EndpointDraf
     reasoningEfforts: profile.reasoningEfforts?.join(", ") ?? "",
     modelIds: profile.discovery.modelIds?.join(", ") ?? "",
     headersJson: JSON.stringify(profile.headers ?? {}),
+    queueConfigured: profile.queue !== undefined,
+    queueEnabled: profile.queue?.enabled ?? false,
+    queueMaxConcurrent: String(queue.maxConcurrent),
+    queueMaxQueueSize: String(queue.maxQueueSize),
+    queueTimeoutMs: String(queue.queueTimeoutMs),
+    queueStrategy: queue.strategy,
+    queueConcurrencyGroup: profile.queue?.concurrencyGroup ?? "",
+    queueRetryOnBusy: queue.retryOnBusy,
+    queueMaxRetries: String(queue.maxRetries),
+    queueRetryDelayMs: String(queue.retryDelayMs),
+    ...(profile.queue?.coordinator ? { queueCoordinator: profile.queue.coordinator } : {}),
+    ...(profile.fallback ? { fallback: profile.fallback } : {}),
   };
 }
 
@@ -71,12 +89,36 @@ export function newEndpointDraft(config: ManagedConfig): EndpointDraft {
     reasoningEfforts: "",
     modelIds: "",
     headersJson: "{}",
+    queueConfigured: false,
+    queueEnabled: false,
+    queueMaxConcurrent: "1",
+    queueMaxQueueSize: "64",
+    queueTimeoutMs: "600000",
+    queueStrategy: "fifo",
+    queueConcurrencyGroup: "",
+    queueRetryOnBusy: true,
+    queueMaxRetries: "3",
+    queueRetryDelayMs: "5000",
   };
 }
 
 export function profileFromEndpointDraft(draft: EndpointDraft): EndpointProfile {
   const headers = parseHeaders(draft.headersJson);
   const modelIds = parseModelIds(draft.modelIds);
+  const queue = draft.queueConfigured || draft.queueEnabled
+    ? {
+        enabled: draft.queueEnabled,
+        maxConcurrent: Number(draft.queueMaxConcurrent.trim()),
+        maxQueueSize: Number(draft.queueMaxQueueSize.trim()),
+        queueTimeoutMs: Number(draft.queueTimeoutMs.trim()),
+        strategy: draft.queueStrategy.trim() || "fifo",
+        concurrencyGroup: draft.queueConcurrencyGroup.trim() || undefined,
+        retryOnBusy: draft.queueRetryOnBusy,
+        maxRetries: Number(draft.queueMaxRetries.trim()),
+        retryDelayMs: Number(draft.queueRetryDelayMs.trim()),
+        ...(draft.queueCoordinator ? { coordinator: draft.queueCoordinator } : {}),
+      }
+    : undefined;
   return normalizeProfile({
     id: draft.id.trim(),
     enabled: draft.enabled,
@@ -85,6 +127,8 @@ export function profileFromEndpointDraft(draft: EndpointDraft): EndpointProfile 
     baseUrl: draft.baseUrl.trim(),
     apiKey: authValue(draft.authMode, draft.authValue),
     headers,
+    queue,
+    ...(draft.fallback ? { fallback: draft.fallback } : {}),
     reasoningEfforts: parseModelIds(draft.reasoningEfforts),
     discovery: draft.discoveryMode === "manual"
       ? { mode: "manual", modelsPath: draft.modelsPath.trim() || "/models", reasoningProbe: draft.reasoningProbe, modelIds }
@@ -111,6 +155,12 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   private modelState: Partial<ModelOverlayState> | undefined;
   private modelOverlay: ModelManagerOverlay | undefined;
   private completion: CompletionState | undefined;
+  private queueSelected = 0;
+  private queueEditingField: QueueField | undefined;
+  private queueSnapshot: SchedulerStatus | undefined;
+  private queuePollTimer: ReturnType<typeof setInterval> | undefined;
+  private queuePollBusy = false;
+  private queueSnapshotFingerprint = "";
   private closed = false;
   private _focused = false;
 
@@ -128,6 +178,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.view = options.initialView === "add" ? "form" : "list";
     this.draft = newEndpointDraft(this.data.config);
     if (this.view === "form") this.beginAdd();
+    this.startQueuePolling();
   }
 
   get focused(): boolean {
@@ -136,10 +187,11 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
 
   set focused(value: boolean) {
     this._focused = value;
-    this.input.focused = value && this.editingField !== undefined;
+    this.input.focused = value && (this.editingField !== undefined || this.queueEditingField !== undefined);
   }
 
   render(width: number): string[] {
+    if (this.view === "form" && this.formSubView === "queue") return this.renderQueueForm(width);
     if (this.view === "form") return this.renderForm(width);
     if (this.view === "models") return this.requireModelOverlay().render(width);
     if (this.view === "completion") return this.renderCompletion(width);
@@ -177,6 +229,10 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
 
   dispose(): void {
     this.closed = true;
+    if (this.queuePollTimer) {
+      clearInterval(this.queuePollTimer);
+      this.queuePollTimer = undefined;
+    }
     this.activeAbort?.abort();
   }
 
@@ -203,7 +259,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
         const marker = selected ? t.accent("→ ") : "  ";
         const primary = `${profile.name}${profile.enabled ? "" : " (off)"}`;
         const endpoint = compactEndpoint(profile.baseUrl);
-        const detail = `${profile.id} · ${profile.api} · ${endpoint} · ${cache ? `${Object.keys(cache.models).length} models` : "no cache"} · ${status}`;
+        const queueDetail = this.queueDetailFor(profile.id);
+        const detail = `${profile.id} · ${profile.api} · ${endpoint} · ${cache ? `${Object.keys(cache.models).length} models` : "no cache"} · ${status}${queueDetail ? ` · ${queueDetail}` : ""}`;
         lines.push(padLine(`${marker}${selected ? t.accent(primary) : primary}`, width));
         lines.push(padLine(`    ${t.muted(detail)}`, width));
         if (selected) selectedRowLine = lines.length - 2;
@@ -337,6 +394,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   }
 
   private handleFormInput(data: string): void {
+    if (this.formSubView === "queue") return this.handleQueueInput(data);
     if (this.editingField) return this.handleFieldEditInput(data);
     if (this.formSubView !== "fields") return this.handleFormOptionInput(data);
     if (matchesKey(data, Key.escape)) return this.returnToList();
@@ -372,7 +430,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     const rows = this.formOptionRows();
     this.optionSelected = clampIndex(this.optionSelected, rows.length);
     if (matchesKey(data, Key.escape)) {
-      this.formSubView = "fields";
+      this.formSubView = this.formSubView === "queueStrategy" ? "queue" : "fields";
       return;
     }
     if (isUp(data)) this.optionSelected = Math.max(0, this.optionSelected - 1);
@@ -393,6 +451,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.formMode = "add";
     this.formSubView = "fields";
     this.formSelected = 0;
+    this.queueEditingField = undefined;
+    this.queueSelected = 0;
     this.draft = newEndpointDraft(this.data.config);
     this.connectionResult = undefined;
     this.connectionFingerprint = undefined;
@@ -404,6 +464,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.formMode = "edit";
     this.formSubView = "fields";
     this.formSelected = 0;
+    this.queueEditingField = undefined;
+    this.queueSelected = 0;
     this.draft = endpointDraftFromProfile(profile);
     this.connectionResult = undefined;
     this.connectionFingerprint = undefined;
@@ -414,6 +476,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.view = "list";
     this.formSubView = "fields";
     this.editingField = undefined;
+    this.queueEditingField = undefined;
     this.modelOverlay = undefined;
     this.completion = undefined;
     this.notice = undefined;
@@ -434,6 +497,12 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
       return this.openOptions("auth", AUTH_MODES.indexOf(this.draft.authMode));
     }
     if (field === "discovery") return this.openOptions("discovery", this.draft.discoveryMode === "endpoint" ? 0 : 1);
+    if (field === "queue") {
+      this.formSubView = "queue";
+      this.queueSelected = 0;
+      this.queueEditingField = undefined;
+      return;
+    }
     if (field === "enabled") {
       this.draft.enabled = !this.draft.enabled;
       return;
@@ -487,6 +556,11 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
         return;
       }
       this.markConnectionStale("auth");
+    } else if (this.formSubView === "queueStrategy") {
+      this.draft.queueStrategy = QUEUE_STRATEGIES[this.optionSelected] ?? "fifo";
+      this.draft.queueConfigured = true;
+      this.formSubView = "queue";
+      return;
     } else {
       this.draft.discoveryMode = this.optionSelected === 0 ? "endpoint" : "manual";
       this.markConnectionStale("discovery");
@@ -620,6 +694,179 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     });
   }
 
+  private renderQueueForm(width: number): string[] {
+    const t = this.theme();
+    const inner = Math.max(20, width - 4);
+    const title = `Queue & Concurrency · ${this.draft.originalId ?? this.draft.id}`;
+    const lines = [padLine(t.accent(t.bold(title)), width), padLine(t.muted("Shared across all Pi processes using this endpoint's concurrency group."), width), padLine("", width)];
+    this.queueSelected = clampIndex(this.queueSelected, QUEUE_FIELDS.length);
+    let selectedFieldLine = -1;
+    let selectedDescLine = -1;
+    for (let index = 0; index < QUEUE_FIELDS.length; index += 1) {
+      const field = QUEUE_FIELDS[index]!;
+      const selected = index === this.queueSelected;
+      const marker = selected ? t.accent("→ ") : "  ";
+      const label = fitCell(queueFieldLabel(field), 21);
+      let value: string;
+      if (selected && this.queueEditingField === field) {
+        this.input.focused = this.focused;
+        value = this.input.render(Math.max(10, inner - 26))[0] ?? "";
+      } else {
+        value = displayQueueValue(this.draft, field);
+      }
+      lines.push(padLine(`${marker}${selected ? t.accent(label) : label}${value}`, width));
+      if (selected) {
+        selectedFieldLine = lines.length - 1;
+        lines.push(padLine(`    ${t.dim(queueFieldDescription(field))}`, width));
+        selectedDescLine = lines.length - 1;
+      }
+    }
+    const transportIssue = this.draft.queueEnabled && this.draft.api ? queueTransportDiagnostic(this.draft.api) : undefined;
+    lines.push(padLine("", width));
+    if (transportIssue) lines.push(padLine(t.warning(transportIssue), width));
+    else if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
+    else lines.push(padLine(t.muted(`Group: ${this.draft.queueConcurrencyGroup.trim() || this.draft.id || "(endpoint id)"}`), width));
+    lines.push(padLine(t.dim(this.queueEditingField ? "enter apply · esc cancel edit" : "enter edit/toggle · ctrl+s save · esc back"), width));
+    return [
+      boxTop(width, t),
+      ...lines.map((line, lineIndex) => frameLine(line, width, t, lineIndex === selectedFieldLine || lineIndex === selectedDescLine ? t.selectionBg : t.panelBg)),
+      boxBottom(width, t),
+    ];
+  }
+
+  private handleQueueInput(data: string): void {
+    this.notice = undefined;
+    if (this.queueEditingField) {
+      if (matchesKey(data, Key.escape)) {
+        this.queueEditingField = undefined;
+        this.input.setValue("");
+        return;
+      }
+      if (isConfirm(data)) {
+        const field = this.queueEditingField;
+        this.applyQueueEdit(field, this.input.getValue());
+        this.queueEditingField = undefined;
+        this.input.setValue("");
+        return;
+      }
+      this.input.handleInput(data);
+      return;
+    }
+    if (matchesKey(data, Key.escape)) {
+      this.formSubView = "fields";
+      return;
+    }
+    if (matchesKey(data, Key.ctrl("s"))) return this.saveDraft();
+    this.queueSelected = clampIndex(this.queueSelected, QUEUE_FIELDS.length);
+    if (isUp(data)) this.queueSelected = Math.max(0, this.queueSelected - 1);
+    else if (isDown(data)) this.queueSelected = Math.min(QUEUE_FIELDS.length - 1, this.queueSelected + 1);
+    else if (isConfirm(data)) this.activateQueueField(QUEUE_FIELDS[this.queueSelected]!);
+  }
+
+  private activateQueueField(field: QueueField): void {
+    if (field === "enabled") {
+      this.draft.queueEnabled = !this.draft.queueEnabled;
+      this.draft.queueConfigured = true;
+      return;
+    }
+    if (field === "retryOnBusy") {
+      this.draft.queueRetryOnBusy = !this.draft.queueRetryOnBusy;
+      this.draft.queueConfigured = true;
+      return;
+    }
+    if (field === "strategy") {
+      this.draft.queueConfigured = true;
+      const strategyIndex = QUEUE_STRATEGIES.indexOf(this.draft.queueStrategy as (typeof QUEUE_STRATEGIES)[number]);
+      this.openOptions("queueStrategy", strategyIndex >= 0 ? strategyIndex : 0);
+      return;
+    }
+    this.queueEditingField = field;
+    this.input.setValue(editableQueueValue(this.draft, field));
+    this.input.focused = this.focused;
+  }
+
+  private applyQueueEdit(field: QueueField, value: string): void {
+    this.draft.queueConfigured = true;
+    switch (field) {
+      case "maxConcurrent":
+        this.draft.queueMaxConcurrent = value.trim();
+        break;
+      case "maxQueueSize":
+        this.draft.queueMaxQueueSize = value.trim();
+        break;
+      case "queueTimeoutMs":
+        this.draft.queueTimeoutMs = value.trim();
+        break;
+      case "concurrencyGroup":
+        this.draft.queueConcurrencyGroup = value.trim();
+        break;
+      case "maxRetries":
+        this.draft.queueMaxRetries = value.trim();
+        break;
+      case "retryDelayMs":
+        this.draft.queueRetryDelayMs = value.trim();
+        break;
+      default:
+        break;
+    }
+  }
+
+  private queueSummary(): string {
+    if (!this.draft.queueConfigured && !this.draft.queueEnabled) return "Off";
+    if (!this.draft.queueEnabled) return "Off (configured)";
+    return `On · ${this.draft.queueMaxConcurrent} active · ${this.draft.queueMaxQueueSize} queued · group ${this.draft.queueConcurrencyGroup.trim() || this.draft.id}`;
+  }
+
+  private queueDetailFor(profileId: string): string | undefined {
+    const snapshot = this.queueSnapshot;
+    if (!snapshot) return undefined;
+    const group = snapshot.groups.find((item) => item.profileIds.includes(profileId));
+    if (!group) return undefined;
+    const parts = [`${group.activeCount}/${group.policy.maxConcurrent} active`, `${group.waitingCount} queued`];
+    if (group.paused) parts.push("paused");
+    if (group.cooldownRemainingMs > 0) parts.push("cooldown");
+    return parts.join(" · ");
+  }
+
+  private startQueuePolling(): void {
+    if (!this.options.operations.queueStatus) return;
+    void this.pollQueueStatus();
+    this.queuePollTimer = setInterval(() => {
+      if (!this.closed) void this.pollQueueStatus();
+    }, 2000);
+    this.queuePollTimer.unref?.();
+  }
+
+  private async pollQueueStatus(): Promise<void> {
+    if (this.queuePollBusy || this.closed || !this.options.operations.queueStatus) return;
+    this.queuePollBusy = true;
+    try {
+      const snapshot = await this.options.operations.queueStatus();
+      const fingerprint = snapshot
+        ? JSON.stringify(
+            snapshot.groups.map((group) => [
+              group.id,
+              group.profileIds,
+              group.activeCount,
+              group.waitingCount,
+              group.policy.maxConcurrent,
+              group.paused,
+              group.cooldownRemainingMs > 0,
+            ]),
+          )
+        : "";
+      if (fingerprint !== this.queueSnapshotFingerprint) {
+        this.queueSnapshot = snapshot;
+        this.queueSnapshotFingerprint = fingerprint;
+        if (!this.closed) this.options.tui.requestRender();
+      }
+    } catch {
+      // Live status is best-effort; queue commands surface connectivity problems.
+    } finally {
+      this.queuePollBusy = false;
+    }
+  }
+
   private applyModelChanges(profileId: string, changes: ModelOverlayChanges): void {
     this.runBusy("Saving model settings…", async () => this.options.operations.saveModelChanges(profileId, changes), (next) => {
       this.data = next;
@@ -672,6 +919,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   private formOptionRows(): string[] {
     if (this.formSubView === "protocol") return [...this.data.runtimeApis, "custom…"];
     if (this.formSubView === "auth") return ["None", "Environment variable", "Literal key", "Shell command"];
+    if (this.formSubView === "queueStrategy") return ["fifo (first in, first out)", "round-robin (fair across sessions/PIDs)"];
     return ["Fetch from endpoint", "Manual model IDs"];
   }
 
@@ -689,6 +937,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     if (field === "reasoningEfforts") return this.draft.reasoningEfforts || "(probe / canonical)";
     if (field === "modelIds") return this.draft.modelIds || "<required>";
     if (field === "headers") return `${Object.keys(safeParseHeaders(this.draft.headersJson)).length} configured`;
+    if (field === "queue") return this.queueSummary();
     return this.draft.enabled ? "Yes" : "No";
   }
 
@@ -809,6 +1058,79 @@ function compactEndpoint(baseUrl: string): string {
   }
 }
 
+
+function queueFieldLabel(field: QueueField): string {
+  const labels: Record<QueueField, string> = {
+    enabled: "Enable queue",
+    maxConcurrent: "Max concurrent",
+    maxQueueSize: "Max pending queue",
+    queueTimeoutMs: "Queue timeout ms",
+    strategy: "Strategy",
+    concurrencyGroup: "Concurrency group",
+    retryOnBusy: "Retry on busy",
+    maxRetries: "Max retries",
+    retryDelayMs: "Retry delay ms",
+  };
+  return labels[field];
+}
+
+function queueFieldDescription(field: QueueField): string {
+  const descriptions: Record<QueueField, string> = {
+    enabled: "Route inference through the shared loopback scheduler. Off keeps the exact legacy behavior.",
+    maxConcurrent: "Total active inference requests allowed across every Pi process in this group. Baudwell: 1.",
+    maxQueueSize: "Maximum pending requests waiting locally. 0 rejects immediately when all slots are busy.",
+    queueTimeoutMs: "Maximum total local wait across retries before returning a timeout without forwarding. Default 600000 (10m).",
+    strategy: "Scheduling strategy. FIFO serves arrivals in order; round-robin gives each session or client PID a turn while keeping FIFO inside each lane.",
+    concurrencyGroup: "Endpoints sharing this name share one active-request budget. Blank uses the endpoint ID. Never put an API key here.",
+    retryOnBusy: "Retry transient 429 concurrency/rate-limit responses with bounded attempts and jitter. Quota/billing errors are never retried.",
+    maxRetries: "Maximum 429 retries per request. 0 disables automatic requeueing.",
+    retryDelayMs: "Base retry delay for exponential backoff. Provider Retry-After headers win when present.",
+  };
+  return descriptions[field];
+}
+
+function displayQueueValue(draft: EndpointDraft, field: QueueField): string {
+  switch (field) {
+    case "enabled":
+      return draft.queueEnabled ? "Yes" : "No";
+    case "maxConcurrent":
+      return draft.queueMaxConcurrent;
+    case "maxQueueSize":
+      return draft.queueMaxQueueSize;
+    case "queueTimeoutMs":
+      return draft.queueTimeoutMs;
+    case "strategy":
+      return draft.queueStrategy || "fifo";
+    case "concurrencyGroup":
+      return draft.queueConcurrencyGroup.trim() || `(endpoint id: ${draft.id || "unset"})`;
+    case "retryOnBusy":
+      return draft.queueRetryOnBusy ? "Yes" : "No";
+    case "maxRetries":
+      return draft.queueMaxRetries;
+    case "retryDelayMs":
+      return draft.queueRetryDelayMs;
+  }
+}
+
+function editableQueueValue(draft: EndpointDraft, field: QueueField): string {
+  switch (field) {
+    case "maxConcurrent":
+      return draft.queueMaxConcurrent;
+    case "maxQueueSize":
+      return draft.queueMaxQueueSize;
+    case "queueTimeoutMs":
+      return draft.queueTimeoutMs;
+    case "concurrencyGroup":
+      return draft.queueConcurrencyGroup;
+    case "maxRetries":
+      return draft.queueMaxRetries;
+    case "retryDelayMs":
+      return draft.queueRetryDelayMs;
+    default:
+      return "";
+  }
+}
+
 function fieldLabel(field: FormField): string {
   const labels: Record<FormField, string> = {
     name: "Display name",
@@ -824,6 +1146,7 @@ function fieldLabel(field: FormField): string {
     reasoningEfforts: "Reasoning efforts",
     modelIds: "Model IDs",
     headers: "Custom headers",
+    queue: "Queue & Concurrency",
     enabled: "Enabled",
   };
   return labels[field];
@@ -844,6 +1167,7 @@ function fieldDescription(field: FormField): string {
     reasoningEfforts: "Comma separated reasoning_effort values this endpoint accepts. Wins over probe results.",
     modelIds: "Comma or whitespace separated exact model IDs.",
     headers: "JSON object. Values may use literal, $ENV, or !command syntax.",
+    queue: "Optional cross-process concurrency limit and request queue. Enter to edit.",
     enabled: "Disabled profiles remain configured but are not registered.",
   };
   return descriptions[field];
@@ -853,6 +1177,7 @@ function optionTitle(view: FormSubView): string {
   if (view === "protocol") return "Select API protocol";
   if (view === "auth") return "Select authentication";
   if (view === "discovery") return "Select model discovery";
+  if (view === "queueStrategy") return "Select scheduling strategy";
   return "Endpoint fields";
 }
 

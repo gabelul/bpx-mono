@@ -25,12 +25,20 @@ import {
 } from "./io.js";
 import { mergeModelsConfig } from "./merge.js";
 import { fetchModelsDevCatalogCached } from "./models-dev.js";
-import { discoverEndpointModels, probeReasoningEfforts, refreshProfileCache, resolveProfileBaseUrl } from "./refresh.js";
+import { discoverEndpointModels, probeReasoningEfforts, refreshProfileCache, resolveApiKey, resolveProfileBaseUrl } from "./refresh.js";
 import { migrateLegacyReasoningCache, supportsEffortPolicy } from "./reasoning.js";
 import { filterRuntimeProviderModels, getRuntimeCapabilities } from "./runtime.js";
 import { confirmAndTestProfileModel } from "./test-message.js";
 import { maskEffectiveConfig, maskSecret } from "./redact.js";
 import { runEndpointsSettings, showEndpointsStatus } from "./settings.js";
+import { runQueueCommand, queueSubcommands } from "./queue-commands.js";
+import { attachQueueToProvider, clearQueueRuntimeForProvider, createDirectStreamSimple, createQueuedFetchForProfile, createQueuedStreamSimpleForProfile, getQueueRegistrationDiagnostics, getQueueRuntimeForProvider } from "./queue-runtime.js";
+import { createFallbackStreamSimple, type FallbackTargetStream } from "./fallback.js";
+import { derivedProviderId, expandQueuedProviderRegistrations, type PhysicalProviderRegistration } from "./provider-registrations.js";
+import { queueTransportMode, resolveEndpointQueueConfig } from "./queue-config.js";
+import { SchedulerRuntime } from "./scheduler/client.js";
+import { getLiveDaemonState, getSchedulerPaths, readDaemonState } from "./scheduler/state.js";
+import { DEFAULT_SCHEDULER_IDLE_MS } from "./scheduler/protocol.js";
 import { EndpointManagerSessionOverlay } from "./endpoint-manager.js";
 import {
   DoctorReportOverlay,
@@ -38,14 +46,14 @@ import {
   ReadOnlyTextOverlay,
   type ModelOverlayChanges,
 } from "./tui.js";
-import type { DiscoveryCache, DoctorIssue, EndpointDiscoveryResult, FileLoadResult, ManagedConfig, ModelConfig, ModelsConfig, EndpointManagerData, EndpointManagerOperations, EndpointProfile, TestMessageResult } from "./types.js";
+import type { DiscoveryCache, DoctorIssue, EndpointDiscoveryResult, FileLoadResult, ManagedConfig, ModelConfig, ModelsConfig, EndpointManagerData, EndpointManagerOperations, EndpointProfile, ProviderConfig as LocalProviderConfig, TestMessageResult } from "./types.js";
 
 interface LoadedState {
   managed: FileLoadResult<ManagedConfig>;
   cache: FileLoadResult<DiscoveryCache>;
   generated: FileLoadResult<ModelsConfig>;
   custom: FileLoadResult<ModelsConfig>;
-  issues: Array<{ level: "info" | "warning" | "error"; code: string; message: string }>;
+  issues: DoctorIssue[];
   staleProfileReminderCount: number;
 }
 
@@ -60,18 +68,233 @@ async function resolveProviderBaseUrl(providerId: string, config: ProviderConfig
   return { ...config, baseUrl: await resolveProfileBaseUrl({ id: providerId, baseUrl: config.baseUrl }) };
 }
 
+interface RegisteredProviderState {
+  ids: Set<string>;
+  byProfile: Map<string, string[]>;
+}
+
+const registeredProviderState: RegisteredProviderState = { ids: new Set(), byProfile: new Map() };
+
+function unregisterProfileProviders(pi: ExtensionAPI, profileId: string): void {
+  const tracked = registeredProviderState.byProfile.get(profileId) ?? [];
+  for (const providerId of new Set([profileId, ...tracked])) {
+    pi.unregisterProvider(providerId);
+    clearQueueRuntimeForProvider(providerId);
+    registeredProviderState.ids.delete(providerId);
+  }
+  registeredProviderState.byProfile.delete(profileId);
+}
+
+type FallbackPreparedProvider = {
+  registration: PhysicalProviderRegistration;
+  config: ProviderConfig & { streamSimple?: (model: Model<Api>, context: never, options?: unknown) => unknown };
+};
+
+async function applyFallbacksToPrepared(input: {
+  prepared: FallbackPreparedProvider[];
+  effective: ModelsConfig;
+  managed: ManagedConfig | undefined;
+}): Promise<DoctorIssue[]> {
+  const issues: DoctorIssue[] = [];
+  const byLogical = new Map<string, FallbackPreparedProvider[]>();
+  for (const entry of input.prepared) {
+    const list = byLogical.get(entry.registration.logicalProfileId) ?? [];
+    list.push(entry);
+    byLogical.set(entry.registration.logicalProfileId, list);
+  }
+  const baseStreams = new Map<string, FallbackPreparedProvider["config"]["streamSimple"]>();
+  for (const entry of input.prepared) {
+    const existing = entry.config.streamSimple;
+    const api = entry.config.api ?? entry.registration.api;
+    const stream = typeof existing === "function" ? existing : createDirectStreamSimple(api);
+    if (stream) baseStreams.set(entry.registration.providerId, stream as FallbackPreparedProvider["config"]["streamSimple"]);
+  }
+  for (const [logicalId, entries] of byLogical) {
+    const profile = input.managed?.profiles[logicalId];
+    const fallback = profile?.fallback;
+    if (!fallback?.enabled || fallback.targets.length === 0) continue;
+    const targets: FallbackTargetStream[] = [];
+    const seenLabels = new Set<string>();
+    for (const spec of fallback.targets) {
+      let record = input.prepared.find(
+        (entry) => entry.registration.providerId === spec.provider && entry.config.models?.some((model) => model.id === spec.model),
+      );
+      if (!record) {
+        record = input.prepared.find(
+          (entry) => entry.registration.logicalProfileId === spec.provider && entry.config.models?.some((model) => model.id === spec.model),
+        );
+      }
+      const modelConfig = record?.config.models?.find((model) => model.id === spec.model);
+      const stream = record ? baseStreams.get(record.registration.providerId) : undefined;
+      if (!record || !modelConfig || !stream) {
+        issues.push({
+          level: "warning",
+          code: "fallback_target_missing",
+          profileId: logicalId,
+          message: `Endpoint ${logicalId}: fallback target ${spec.provider}/${spec.model} is not a registered provider model; target skipped.`,
+        });
+        continue;
+      }
+      const label = `${record.registration.providerId}/${spec.model}`;
+      if (seenLabels.has(label)) continue;
+      seenLabels.add(label);
+      const targetProfile = input.managed?.profiles[record.registration.logicalProfileId] ?? record.registration.profile;
+      const targetLogicalId = targetProfile?.id ?? record.registration.providerId;
+      try {
+        const rawKey = targetProfile?.apiKey ?? record.config.apiKey;
+        const apiKey = (await resolveApiKey(rawKey, targetLogicalId)) ?? "unused";
+        const headers: Record<string, string> = {};
+        for (const [key, value] of Object.entries(targetProfile?.headers ?? record.config.headers ?? {})) {
+          const resolvedValue = await resolveApiKey(value, targetLogicalId);
+          if (resolvedValue === undefined) throw new Error(`header ${key} has no value`);
+          headers[key] = resolvedValue;
+        }
+        const api = modelConfig.api ?? record.config.api ?? targetProfile?.api ?? "";
+        const baseUrl = record.config.baseUrl ?? targetProfile?.baseUrl ?? "";
+        const targetModel = {
+          ...modelConfig,
+          name: modelConfig.name ?? modelConfig.id,
+          api,
+          provider: record.registration.providerId,
+          baseUrl,
+        } as unknown as Model<Api>;
+        const resolveTargetAuth = async () => {
+          const currentRawKey = targetProfile?.apiKey ?? record.config.apiKey;
+          const currentKey = (await resolveApiKey(currentRawKey, targetLogicalId)) ?? "unused";
+          const currentHeaders: Record<string, string> = {};
+          for (const [key, value] of Object.entries(targetProfile?.headers ?? record.config.headers ?? {})) {
+            const resolvedValue = await resolveApiKey(value, targetLogicalId);
+            if (resolvedValue === undefined) throw new Error(`header ${key} has no value`);
+            currentHeaders[key] = resolvedValue;
+          }
+          return {
+            apiKey: currentKey,
+            ...(Object.keys(currentHeaders).length > 0 ? { headers: currentHeaders } : {}),
+          };
+        };
+        targets.push({
+          label,
+          model: targetModel,
+          streamSimple: stream as never,
+          apiKey,
+          ...(Object.keys(headers).length > 0 ? { headers } : {}),
+          resolveAuth: resolveTargetAuth,
+        });
+      } catch (error) {
+        issues.push({
+          level: "warning",
+          code: "fallback_target_unresolved",
+          profileId: logicalId,
+          message: `Endpoint ${logicalId}: fallback target ${spec.provider}/${spec.model} could not resolve its credentials (${error instanceof Error ? error.message : String(error)}); target skipped.`,
+        });
+      }
+    }
+    if (targets.length === 0) continue;
+    for (const entry of entries) {
+      const primaryStream = baseStreams.get(entry.registration.providerId);
+      if (!primaryStream) continue;
+      entry.config.streamSimple = createFallbackStreamSimple({
+        primaryLabel: `${entry.registration.providerId}`,
+        primaryStream: primaryStream as never,
+        targets,
+      }) as never;
+    }
+  }
+  return issues;
+}
+
+async function applyProviderRegistrations(input: {
+  pi: ExtensionAPI;
+  effective: ModelsConfig;
+  managed: ManagedConfig | undefined;
+  idleTimeoutMs: number;
+  schedulerPaths: ReturnType<typeof getSchedulerPaths>;
+}): Promise<{ issues: DoctorIssue[]; registeredIds: Set<string> }> {
+  const expanded = expandQueuedProviderRegistrations(input.effective, input.managed);
+  const issues: DoctorIssue[] = [...expanded.issues];
+  const groups = new Map<string, PhysicalProviderRegistration[]>();
+  for (const registration of expanded.registrations) {
+    const list = groups.get(registration.logicalProfileId) ?? [];
+    list.push(registration);
+    groups.set(registration.logicalProfileId, list);
+  }
+  type PreparedProvider = {
+    registration: PhysicalProviderRegistration;
+    config: ProviderConfig & { streamSimple?: (model: Model<Api>, context: never, options?: unknown) => unknown };
+  };
+  const prepared: PreparedProvider[] = [];
+  const byProfile = new Map<string, string[]>();
+  for (const [logicalProfileId, registrations] of groups) {
+    const pending: PreparedProvider[] = [];
+    let failed = false;
+    for (const registration of registrations) {
+      const resolved = await resolveProviderBaseUrl(registration.providerId, registration.providerConfig as ProviderConfig);
+      const queued = await attachQueueToProvider({
+        providerId: registration.providerId,
+        profile: registration.profile,
+        providerConfig: resolved as unknown as LocalProviderConfig,
+        paths: input.schedulerPaths,
+        idleTimeoutMs: input.idleTimeoutMs,
+      });
+      issues.push(...queued.diagnostics);
+      if (queued.diagnostics.some((issue) => issue.level === "error")) failed = true;
+      pending.push({ registration, config: queued.config as PreparedProvider["config"] });
+    }
+    if (failed) {
+      for (const entry of pending) {
+        clearQueueRuntimeForProvider(entry.registration.providerId);
+        input.pi.unregisterProvider(entry.registration.providerId);
+      }
+      continue;
+    }
+    prepared.push(...pending);
+    byProfile.set(logicalProfileId, registrations.map((registration) => registration.providerId));
+  }
+  issues.push(...(await applyFallbacksToPrepared({ prepared, effective: input.effective, managed: input.managed })));
+
+  const registeredIds = new Set<string>();
+  for (const entry of prepared) {
+    input.pi.registerProvider(entry.registration.providerId, entry.config);
+    registeredIds.add(entry.registration.providerId);
+  }
+  for (const previousId of [...registeredProviderState.ids]) {
+    if (registeredIds.has(previousId)) continue;
+    input.pi.unregisterProvider(previousId);
+    clearQueueRuntimeForProvider(previousId);
+  }
+  registeredProviderState.ids = registeredIds;
+  registeredProviderState.byProfile = byProfile;
+  return { issues, registeredIds };
+}
+
 export async function registerGeneratedProviders(pi: ExtensionAPI): Promise<LoadedState> {
   const paths = getConfigPaths();
+  const schedulerPaths = getSchedulerPaths();
   const state = await loadState(paths);
+  const managed = state.managed.value;
+  const idleTimeoutMs = managed?.settings?.schedulerIdleTimeoutMs ?? DEFAULT_SCHEDULER_IDLE_MS;
+  // A malformed managed config must not fall through to unqueued registrations:
+  // the queue/coordinator/fallback policy is unknown, so fail closed until fixed.
+  if (state.managed.error) {
+    for (const previousId of [...registeredProviderState.ids]) {
+      pi.unregisterProvider(previousId);
+      clearQueueRuntimeForProvider(previousId);
+    }
+    registeredProviderState.ids = new Set();
+    registeredProviderState.byProfile = new Map();
+    return {
+      ...state,
+      staleProfileReminderCount: 0,
+    };
+  }
   if (state.generated.value) {
     const effective = mergeModelsConfig(state.generated.value, state.custom.value);
-    for (const [providerId, providerConfig] of Object.entries(effective.providers)) {
-      pi.registerProvider(providerId, await resolveProviderBaseUrl(providerId, providerConfig as ProviderConfig));
-    }
+    const applied = await applyProviderRegistrations({ pi, effective, managed, idleTimeoutMs, schedulerPaths });
+    state.issues.push(...applied.issues);
   }
   return {
     ...state,
-    staleProfileReminderCount: state.managed.value && state.cache.value ? countStaleProfileReminders(state.managed.value, state.cache.value, new Date()) : 0,
+    staleProfileReminderCount: managed && state.cache.value ? countStaleProfileReminders(managed, state.cache.value, new Date()) : 0,
   };
 }
 
@@ -87,7 +310,8 @@ export function countStaleProfileReminders(config: ManagedConfig, cache: Discove
 }
 
 export function isProfileInUse(currentModel: { provider?: string } | undefined, profileId: string): boolean {
-  return currentModel?.provider === profileId;
+  const provider = currentModel?.provider;
+  return provider === profileId || (typeof provider === "string" && provider.startsWith(`${profileId}--`));
 }
 
 export function registerEndpointCommand(pi: ExtensionAPI): void {
@@ -95,12 +319,21 @@ export function registerEndpointCommand(pi: ExtensionAPI): void {
     description: "Manage model endpoints, discovery, metadata sources, and generated Pi model config.",
     getArgumentCompletions: async (prefix: string) => {
       const parts = prefix.split(/\s+/);
+      if (parts[0] === "queue" && parts.length >= 2) {
+        if (parts[1] === "clear" || parts[1] === "pause" || parts[1] === "resume") {
+          const profiles = (await loadManagedConfig(getConfigPaths())).value?.profiles ?? {};
+          const profilePrefix = parts[parts.length - 1] ?? "";
+          return Object.keys(profiles).filter((profileId) => profileId.startsWith(profilePrefix)).map((profileId) => ({ value: `queue ${parts[1]} ${profileId}`, label: profileId }));
+        }
+        const subPrefix = parts[1] ?? "";
+        return queueSubcommands().filter((command) => command.startsWith(subPrefix)).map((command) => ({ value: `queue ${command}`, label: command }));
+      }
       if (["refresh", "test", "probe-reasoning", "on", "off"].includes(parts[0] ?? "") && prefix.includes(" ")) {
         const profiles = (await loadManagedConfig(getConfigPaths())).value?.profiles ?? {};
         const profilePrefix = parts.at(-1) ?? "";
         return Object.keys(profiles).filter((profileId) => profileId.startsWith(profilePrefix)).map((profileId) => ({ value: profileId, label: profileId }));
       }
-      const commands = ["doctor", "list", "refresh", "test", "probe-reasoning", "on", "off", "export", "open", "add", "settings", "status"];
+      const commands = ["doctor", "list", "refresh", "test", "probe-reasoning", "on", "off", "export", "open", "add", "settings", "status", "queue"];
       return commands.filter((command) => command.startsWith(prefix.trim())).map((command) => ({ value: command, label: command }));
     },
     handler: async (args, ctx) => {
@@ -123,6 +356,7 @@ async function handleEndpointCommand(pi: ExtensionAPI, args: string, ctx: Extens
   if (command === "add") return openEndpointManager(pi, ctx, "add");
   if (command === "settings") return runEndpointsSettings(ctx);
   if (command === "status") return showEndpointsStatus(ctx);
+  if (command === "queue") return handleQueueCommand(pi, ctx, rest);
   ctx.ui.notify(`Unknown /endpoints command: ${command}`, "error");
 }
 
@@ -174,6 +408,7 @@ async function loadEndpointManagerData(ctx: ExtensionCommandContext): Promise<En
       generated: state.generated,
       custom: state.custom,
       runtimeAdapters: getRuntimeCapabilities(ctx).adapters,
+      queueDiagnostics: [...getQueueRegistrationDiagnostics(), ...queueRegistrationIssues(state.managed.value, state.generated.value)],
     }),
   };
 }
@@ -224,6 +459,11 @@ function endpointManagerOperations(pi: ExtensionAPI, ctx: ExtensionCommandContex
       await setProfileEnabled(pi, ctx, profileId, !(current?.enabled ?? true));
       return requiredEndpointManagerData(await loadEndpointManagerData(ctx));
     },
+    queueStatus: async () => {
+      const paths = getConfigPaths();
+      const idleTimeoutMs = (await loadManagedConfig(paths)).value?.settings?.schedulerIdleTimeoutMs ?? DEFAULT_SCHEDULER_IDLE_MS;
+      return new SchedulerRuntime({ paths: getSchedulerPaths(), idleTimeoutMs, routes: [] }).getStatus();
+    },
   };
 }
 
@@ -232,8 +472,29 @@ function requiredEndpointManagerData(data: EndpointManagerData | undefined): End
   return data;
 }
 
-function fetchWithSignal(signal: AbortSignal): typeof fetch {
-  return (input, init) => fetch(input, { ...init, signal: AbortSignal.any([signal, init?.signal].filter((item): item is AbortSignal => item !== undefined)) });
+function fetchWithSignal(signal: AbortSignal, base: typeof fetch = fetch): typeof fetch {
+  return (input, init) => base(input, { ...init, signal: AbortSignal.any([signal, init?.signal].filter((item): item is AbortSignal => item !== undefined)) });
+}
+
+async function resolveInferenceProbeFetcher(
+  profile: EndpointProfile,
+  idleTimeoutMs: number,
+  signal: AbortSignal | undefined,
+): Promise<{ fetcher?: typeof fetch; error?: string }> {
+  if (!resolveEndpointQueueConfig(profile)) return {};
+  if (queueTransportMode(profile.api) === "lease") return {};
+  try {
+    const queued = await createQueuedFetchForProfile({ profile, paths: getSchedulerPaths(), idleTimeoutMs });
+    return { fetcher: signal ? fetchWithSignal(signal, queued) : queued };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    // Never fall back to a direct POST when queueing is enabled: fail the probe
+    // locally instead of silently bypassing the concurrency limit.
+    const rejecting = (async () => {
+      throw new Error(`bpx-endpoints queue unavailable for ${profile.id}: ${reason}`);
+    }) as typeof fetch;
+    return { fetcher: rejecting, error: reason };
+  }
 }
 
 function describeConnectionTestFailure(profile: EndpointProfile, error: unknown): string {
@@ -301,7 +562,7 @@ async function deleteProfileFlow(pi: ExtensionAPI, ctx: ExtensionCommandContext,
   await writeManagedConfig(paths, loaded.value);
   await removeProfileFromGenerated(paths, profileId);
   await removeProfileFromCache(paths, profileId);
-  pi.unregisterProvider(profileId);
+  unregisterProfileProviders(pi, profileId);
   ctx.ui.notify(`Deleted ${profileId}`, "info");
 }
 
@@ -317,12 +578,38 @@ async function testSpecificProfileModel(pi: ExtensionAPI, ctx: ExtensionCommandC
     ctx.ui.notify(`No cached model ${modelId} for ${profileId}. Refresh first.`, "warning");
     return undefined;
   }
-  const effectiveModel = ctx.modelRegistry.find(profileId, modelId) as Model<Api> | undefined;
+  const modelApi = profile.modelOverrides?.[modelId]?.api ?? profile.api;
+  const physicalProviderId = modelApi !== profile.api ? derivedProviderId(profileId, modelApi) : profileId;
+  const effectiveModel = (ctx.modelRegistry.find(physicalProviderId, modelId) ?? ctx.modelRegistry.find(profileId, modelId)) as Model<Api> | undefined;
+  const idleTimeoutMs = (await loadManagedConfig(paths)).value?.settings?.schedulerIdleTimeoutMs ?? DEFAULT_SCHEDULER_IDLE_MS;
+  let queuedFetch: typeof fetch | undefined;
+  let queuedStream: Parameters<typeof confirmAndTestProfileModel>[0]["streamSimple"];
+  if (resolveEndpointQueueConfig(profile)) {
+    try {
+      if (queueTransportMode(modelApi) === "lease") {
+        queuedStream = await createQueuedStreamSimpleForProfile({
+          profile,
+          paths: getSchedulerPaths(),
+          idleTimeoutMs,
+          model: modelId,
+          api: modelApi,
+          providerId: physicalProviderId,
+        });
+      } else {
+        queuedFetch = await createQueuedFetchForProfile({ profile, paths: getSchedulerPaths(), idleTimeoutMs, model: modelId, api: modelApi, providerId: physicalProviderId });
+      }
+    } catch (error) {
+      ctx.ui.notify(`Test message not sent for ${profileId}: queueing is enabled but the scheduler is unavailable (${error instanceof Error ? error.message : String(error)}).`, "error");
+      return undefined;
+    }
+  }
   const result = await confirmAndTestProfileModel({
     profile,
     cachedModel,
     signal,
     model: effectiveModel,
+    fetch: queuedFetch,
+    streamSimple: queuedStream,
     confirm: (title, message) => ctx.ui.confirm(title, message),
     notify: (message, type) => ctx.ui.notify(message, type),
   });
@@ -468,7 +755,24 @@ async function probeReasoningAndRegenerate(
     ctx.ui.notify(`No cached models for ${profileId}. Refresh first.`, "warning");
     return undefined;
   }
-  const result = await probeReasoningEfforts({ profile, modelId: targetModelId, fetcher: signal ? fetchWithSignal(signal) : undefined });
+  const idleTimeoutMs = managed.value?.settings?.schedulerIdleTimeoutMs ?? DEFAULT_SCHEDULER_IDLE_MS;
+  let probeFetcher: typeof fetch | undefined = signal ? fetchWithSignal(signal) : undefined;
+  const probeModelApi = profile.modelOverrides?.[targetModelId]?.api ?? profile.api;
+  if (resolveEndpointQueueConfig(profile) && queueTransportMode(probeModelApi) === "lease") {
+    ctx.ui.notify(`Reasoning probe skipped for ${profileId}: ${probeModelApi} uses lease-mode queueing and has no fetch probe path.`, "info");
+    return undefined;
+  }
+  if (resolveEndpointQueueConfig(profile)) {
+    try {
+      const probeProviderId = probeModelApi !== profile.api ? derivedProviderId(profileId, probeModelApi) : profileId;
+      const queued = await createQueuedFetchForProfile({ profile, paths: getSchedulerPaths(), idleTimeoutMs, model: targetModelId, api: probeModelApi, providerId: probeProviderId });
+      probeFetcher = signal ? fetchWithSignal(signal, queued) : queued;
+    } catch (error) {
+      ctx.ui.notify(`Reasoning probe skipped for ${profileId}: queueing is enabled but the scheduler is unavailable (${error instanceof Error ? error.message : String(error)}).`, "error");
+      return undefined;
+    }
+  }
+  const result = await probeReasoningEfforts({ profile, modelId: targetModelId, fetcher: probeFetcher });
   const cache = (await loadCache(paths)).value ?? { version: 1, profiles: {} };
   if (!cache.profiles[profileId]) {
     ctx.ui.notify(`No cached profile ${profileId}. Refresh first.`, "warning");
@@ -672,14 +976,20 @@ async function refreshCommand(pi: ExtensionAPI, ctx: ExtensionCommandContext, pr
     }
     const nextCache: DiscoveryCache = { version: 1, profiles: { ...previousCache.profiles } };
     let succeeded = 0;
+    const refreshIdleTimeoutMs = managed.value?.settings?.schedulerIdleTimeoutMs ?? DEFAULT_SCHEDULER_IDLE_MS;
     for (const profile of profiles) {
       try {
+        const probe = await resolveInferenceProbeFetcher(profile, refreshIdleTimeoutMs, operationSignal);
+        if (probe.error) {
+          issues.push({ level: "warning", code: "queue_probe_unavailable", profileId: profile.id, message: `Profile ${profile.id}: reasoning probe skipped because the queue scheduler is unavailable (${probe.error}).` });
+        }
         nextCache.profiles[profile.id] = await refreshProfileCache({
           profile,
           runtime,
           modelsDevModels,
           previous: previousCache.profiles[profile.id],
           fetcher: fetchWithSignal(operationSignal),
+          probeFetcher: probe.fetcher,
         });
         succeeded += 1;
       } catch (error) {
@@ -688,7 +998,7 @@ async function refreshCommand(pi: ExtensionAPI, ctx: ExtensionCommandContext, pr
     }
     const previousGenerated = await loadModelsConfig(paths.generated);
     const generated = generateModelsConfig(managed.value, nextCache, runtime);
-    await registerEffectiveProviders(pi, generated.config, ctx, previousGenerated.value);
+    await registerEffectiveProviders(pi, generated.config, ctx, previousGenerated.value, managed.value);
     await writeCache(paths, nextCache);
     await writeGeneratedConfig(paths, generated.config);
     for (const issue of [...issues, ...generated.issues]) ctx.ui.notify(issue.message, notifyTypeForIssue(issue));
@@ -725,7 +1035,7 @@ async function saveEndpointProfile(
     delete config.profiles[originalId];
     await removeProfileFromGenerated(paths, originalId);
     await removeProfileFromCache(paths, originalId);
-    pi.unregisterProvider(originalId);
+    unregisterProfileProviders(pi, originalId);
   }
   config.profiles[profile.id] = profile;
   await writeManagedConfig(paths, config);
@@ -741,6 +1051,11 @@ async function saveEndpointProfile(
   }
   const previousCache = (await loadCache(paths)).value ?? { version: 1, profiles: {} };
   const nextCache: DiscoveryCache = { version: 1, profiles: { ...previousCache.profiles } };
+  const saveIdleTimeoutMs = config.settings?.schedulerIdleTimeoutMs ?? DEFAULT_SCHEDULER_IDLE_MS;
+  const saveProbe = await resolveInferenceProbeFetcher(profile, saveIdleTimeoutMs, signal);
+  if (saveProbe.error) {
+    ctx.ui.notify(`Reasoning probe skipped for ${profile.id}: queue scheduler unavailable (${saveProbe.error}).`, "warning");
+  }
   nextCache.profiles[profile.id] = await refreshProfileCache({
     profile,
     runtime,
@@ -748,26 +1063,42 @@ async function saveEndpointProfile(
     discoveryResult: discovery,
     previous: previousCache.profiles[profile.id],
     fetcher: fetchWithSignal(signal),
+    probeFetcher: saveProbe.fetcher,
   });
   await writeCache(paths, nextCache);
   const previousGenerated = await loadModelsConfig(paths.generated);
   const generated = generateModelsConfig(config, nextCache, runtime);
   await writeGeneratedConfig(paths, generated.config);
-  await registerEffectiveProviders(pi, generated.config, ctx, previousGenerated.value);
+  await registerEffectiveProviders(pi, generated.config, ctx, previousGenerated.value, config);
   for (const issue of generated.issues) ctx.ui.notify(issue.message, notifyTypeForIssue(issue));
   const data = requiredEndpointManagerData(await loadEndpointManagerData(ctx));
   return { data, profileId: profile.id, modelCount: Object.keys(nextCache.profiles[profile.id].models).length };
 }
 
-async function registerEffectiveProviders(pi: ExtensionAPI, generated: ModelsConfig, ctx: ExtensionCommandContext, previousGenerated?: ModelsConfig): Promise<void> {
+async function registerEffectiveProviders(
+  pi: ExtensionAPI,
+  generated: ModelsConfig,
+  ctx: ExtensionCommandContext,
+  previousGenerated: ModelsConfig | undefined,
+  managedConfig: ManagedConfig,
+): Promise<void> {
   const paths = getConfigPaths();
   const custom = await loadModelsConfig(paths.custom);
   const effective = mergeModelsConfig(generated, custom.value);
-  for (const [providerId, providerConfig] of Object.entries(effective.providers)) {
-    pi.registerProvider(providerId, await resolveProviderBaseUrl(providerId, providerConfig as ProviderConfig));
-  }
+  const idleTimeoutMs = managedConfig.settings?.schedulerIdleTimeoutMs ?? DEFAULT_SCHEDULER_IDLE_MS;
+  const applied = await applyProviderRegistrations({
+    pi,
+    effective,
+    managed: managedConfig,
+    idleTimeoutMs,
+    schedulerPaths: getSchedulerPaths(),
+  });
+  for (const issue of applied.issues) ctx.ui.notify(issue.message, notifyTypeForIssue(issue));
   for (const providerId of Object.keys(previousGenerated?.providers ?? {})) {
-    if (!effective.providers[providerId]) pi.unregisterProvider(providerId);
+    if (!applied.registeredIds.has(providerId)) {
+      pi.unregisterProvider(providerId);
+      clearQueueRuntimeForProvider(providerId);
+    }
   }
 }
 
@@ -778,7 +1109,7 @@ async function regenerateAndApply(pi: ExtensionAPI, ctx: ExtensionCommandContext
   const cache = (await loadCache(paths)).value ?? { version: 1, profiles: {} };
   const generated = generateModelsConfig(config, cache, runtime);
   await writeGeneratedConfig(paths, generated.config);
-  await registerEffectiveProviders(pi, generated.config, ctx, previousGenerated.value);
+  await registerEffectiveProviders(pi, generated.config, ctx, previousGenerated.value, config);
   return generated;
 }
 
@@ -822,10 +1153,90 @@ async function toggleProfileEnabledCommand(pi: ExtensionAPI, ctx: ExtensionComma
   }
 }
 
+async function handleQueueCommand(pi: ExtensionAPI, ctx: ExtensionCommandContext, rest: string[]): Promise<void> {
+  if (rest[0] === "doctor") return notifyDoctor(ctx);
+  await runQueueCommand(ctx, rest);
+}
+
+function queueRegistrationIssues(managed: ManagedConfig | undefined, generated: ModelsConfig | undefined): DoctorIssue[] {
+  if (!managed) return [];
+  const issues: DoctorIssue[] = [];
+  for (const profile of Object.values(managed.profiles)) {
+    if (!profile.enabled) continue;
+    if (!resolveEndpointQueueConfig(profile)) continue;
+    if (!generated?.providers?.[profile.id]) continue;
+    if (getQueueRuntimeForProvider(profile.id)) continue;
+    issues.push({
+      level: "warning",
+      code: "queue_registration_bypassed",
+      profileId: profile.id,
+      message: `Profile ${profile.id} has queueing enabled but this process has not registered a queued provider for it. Requests could bypass the scheduler — run /endpoints refresh ${profile.id} or check /endpoints queue doctor.`,
+    });
+  }
+  return issues;
+}
+
+async function queueConnectivityIssues(paths: ReturnType<typeof getConfigPaths>, managed: ManagedConfig | undefined): Promise<DoctorIssue[]> {
+  const schedulerPaths = getSchedulerPaths();
+  const issues: DoctorIssue[] = [];
+  const queuedProfiles = managed ? Object.values(managed.profiles).filter((profile) => profile.enabled && resolveEndpointQueueConfig(profile)) : [];
+  const idleTimeoutMs = managed?.settings?.schedulerIdleTimeoutMs ?? DEFAULT_SCHEDULER_IDLE_MS;
+  const state = readDaemonState(schedulerPaths);
+  const live = await getLiveDaemonState(schedulerPaths);
+  if (state && !live) {
+    issues.push({
+      level: "warning",
+      code: "queue_stale_daemon",
+      message: `Scheduler state file ${schedulerPaths.state} points at a dead or unhealthy daemon. The next queued request will replace it automatically.`,
+    });
+  }
+  if (queuedProfiles.length > 0 && !live && !state) {
+    issues.push({
+      level: "info",
+      code: "queue_scheduler_not_running",
+      message: "Queueing is configured but the scheduler is not running right now. It starts on demand with the next queued inference request and exits after inactivity.",
+    });
+  }
+  if (live) {
+    const status = await new SchedulerRuntime({ paths: schedulerPaths, idleTimeoutMs, routes: [] }).getStatus();
+    if (!status) {
+      issues.push({
+        level: "warning",
+        code: "queue_scheduler_unreachable",
+        message: "Scheduler daemon state is present but the status endpoint did not respond.",
+      });
+    } else {
+      for (const group of status.groups) {
+        for (const active of group.active) {
+          if (active.ageMs > 15 * 60 * 1000) {
+            issues.push({
+              level: "warning",
+              code: "queue_stalled_request",
+              profileId: active.profileId,
+              message: `Request ${active.id} for ${active.profileId} has been active for ${Math.round(active.ageMs / 60000)}m. Inspect with /endpoints queue status and cancel with /endpoints queue cancel ${active.id} if hung.`,
+            });
+          }
+        }
+      }
+    }
+  }
+  return issues;
+}
+
 async function notifyDoctor(ctx: ExtensionCommandContext): Promise<void> {
   const paths = getConfigPaths();
   const state = await loadState(paths);
-  const report = buildDoctorReport({ configDir: paths.dir, managed: state.managed, cache: state.cache, generated: state.generated, custom: state.custom, runtimeAdapters: getRuntimeCapabilities(ctx).adapters });
+  const extraIssues = await queueConnectivityIssues(paths, state.managed.value);
+  const report = buildDoctorReport({
+    configDir: paths.dir,
+    managed: state.managed,
+    cache: state.cache,
+    generated: state.generated,
+    custom: state.custom,
+    runtimeAdapters: getRuntimeCapabilities(ctx).adapters,
+    queueDiagnostics: [...getQueueRegistrationDiagnostics(), ...queueRegistrationIssues(state.managed.value, state.generated.value)],
+    extraIssues,
+  });
   await ctx.ui.custom<void>((_tui, theme, _keybindings, close) => new DoctorReportOverlay(report, close, overlayThemeFromPi(theme)), { overlay: true, overlayOptions: centeredOverlayOptions(110, 80) });
 }
 

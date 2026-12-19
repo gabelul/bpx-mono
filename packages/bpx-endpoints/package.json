@@ -27,7 +27,10 @@
     "access": "public"
   },
   "scripts": {
-    "test": "vitest run"
+    "test": "vitest run",
+    "build:daemon": "esbuild src/scheduler/daemon.ts --bundle --platform=node --format=esm --target=node22 --outfile=src/scheduler/daemon.mjs --banner:js='// Generated from src/scheduler/daemon.ts — rebuild with npm run build:daemon (esbuild). Do not edit by hand.'",
+    "smoke:pack": "node scripts/smoke-pack.mjs",
+    "build:coordinator": "esbuild src/coordinator/server.ts --bundle --platform=node --format=esm --target=node22 --outfile=src/coordinator/coordinator.mjs --banner:js='#!/usr/bin/env node\n// Generated from src/coordinator/server.ts — rebuild with npm run build:coordinator (esbuild). Do not edit by hand.'"
   },
   "dependencies": {
     "@juicesharp/rpiv-config": "^1.20.0"
@@ -38,6 +41,9 @@
     "README.md",
     "CHANGELOG.md"
   ],
+  "bin": {
+    "bpx-coordinator": "src/coordinator/coordinator.mjs"
+  },
   "pi": {
     "extensions": [
       "./index.ts"

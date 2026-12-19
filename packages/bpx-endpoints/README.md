@@ -12,7 +12,7 @@
 
 pi ships with presets for the big hosted providers, and that's fine until your models live somewhere pi has never heard of. A load balancer in front of your model accounts. The vLLM box under the desk. A regional gateway with its own key dance. The stock answer is hand-editing `~/.pi/agent/models.json`, then hand-updating it every time the endpoint's model list changes — which is exactly the kind of chore I build tools to kill.
 
-`bpx-endpoints` puts all of it behind one command: `/endpoints`. Point an endpoint at pi and it discovers the model list, pulls parameter metadata from pi's registry plus [models.dev](https://models.dev), generates the config, and registers the endpoint into your live session. One pi-native panel holds the model-by-model knobs; refresh and doctor keep it honest over time.
+`bpx-endpoints` puts all of it behind one command: `/endpoints`. Point an endpoint at pi and it discovers the model list, pulls parameter metadata from pi's registry plus [models.dev](https://models.dev), generates the config, and registers the endpoint into your live session. One pi-native panel holds the model-by-model knobs; refresh and doctor keep it honest over time. When a provider enforces concurrency limits — one stream per purchased slot, say — an optional shared queue coordinates inference across every Pi process and subagent without touching prompts or models.
 
 Works in [pi](https://pi.dev) (the coding agent, v0.80+).
 
@@ -35,7 +35,7 @@ pi install npm:@booplex/bpx-endpoints
 
 1. Run `/endpoints` and press `a` to add an endpoint.
 2. Fill in the form: an id, the base URL (`http://localhost:11434/v1` for a local Ollama, say), the API protocol, and the key — or Authentication None for open local endpoints.
-3. Choose how models are discovered: the endpoint's own `/models` list (default) or manual ids. Press `ctrl+t` to test the connection, `ctrl+s` to save.
+3. Choose how models are discovered: the endpoint's own `/models` list (default) or manual ids. Open **Queue & Concurrency** if the provider limits concurrent requests. Press `ctrl+t` to test the connection, `ctrl+s` to save.
 
 That's it. The models register into your running pi session immediately — no restart, no hand-written JSON. From the manager you can refresh (`r`), edit, clone (`y`), delete (`x`), toggle on/off (`o`, or `/endpoints on|off <id>`), and drill into per-model settings.
 
@@ -54,12 +54,280 @@ That's it. The models register into your running pi session immediately — no r
 /endpoints probe-reasoning [id]  Probe accepted reasoning_effort values
 /endpoints on <id>         Enable an endpoint — models return to the picker
 /endpoints off <id>        Disable an endpoint — models leave the picker
-/endpoints doctor          Diagnose config / cache / generated / custom state
+/endpoints doctor          Diagnose config / cache / generated / custom + queue state
 /endpoints export [path]   Write masked effective generated + custom config
 /endpoints open            Show the config file + state directory paths
+
+/endpoints queue              Detailed live queue view (active, waiting, stats)
+/endpoints queue status       Same detail as the bare command
+/endpoints queue stats        Compact completed / canceled / 429 / wait counters
+/endpoints queue clear <id>   Cancel pending requests for an endpoint (confirms)
+/endpoints queue cancel <req> Cancel one request (active cancel asks first)
+/endpoints queue pause <id>   Stop dispatching new requests; active ones finish
+/endpoints queue resume <id>  Resume dispatch for an endpoint / group
+/endpoints queue reset-stats  Reset counters and wait-time samples
+/endpoints queue doctor       Full doctor report including queue diagnostics
 ```
 
 The manager is the primary interface; the subcommands are shortcuts for scripting and recovery. It renders as a framed, solid panel centered at 104 columns — filled with your theme's card background, selected rows highlighted — so it reads as a dialog instead of more chat text. Model management, refresh, and completion happen inside the same panel session; the advanced override layer is one keystroke away.
+
+## Request concurrency and cross-process queueing
+
+Providers like Baudwell, OpenScale and Kourier count **concurrent** inference requests, not tokens or requests per minute. Baudwell's one-stream plan is the sharpest example: two parallel calls get `Your stream is busy with another request.` and the second one dies with a 429. Subagents, extra terminals and independent Pi sessions all hit the same endpoint, so a semaphore inside one extension instance does nothing.
+
+The optional queue makes the limit real across the whole machine.
+
+```json
+{
+  "profiles": {
+    "baudwell": {
+      "queue": {
+        "enabled": true,
+        "maxConcurrent": 1,
+        "maxQueueSize": 64,
+        "queueTimeoutMs": 600000,
+        "strategy": "fifo",
+        "concurrencyGroup": "baudwell-main",
+        "retryOnBusy": true,
+        "maxRetries": 3,
+        "retryDelayMs": 5000
+      }
+    }
+  }
+}
+```
+
+Defaults when `queue.enabled` is true: `maxConcurrent: 1`, `maxQueueSize: 64`, `queueTimeoutMs: 600000` (10 minutes), `strategy: "fifo"`, `concurrencyGroup` = the endpoint id, `retryOnBusy: true`, `maxRetries: 3`, `retryDelayMs: 5000`. `strategy` accepts `"fifo"` or `"round-robin"`. A profile without a `queue` block behaves exactly as it did before — no daemon, no wrapper, no queue.
+
+### How it works
+
+The extension starts a small local scheduler daemon on demand over a private Unix socket (macOS/Linux) or Windows named pipe:
+
+- One daemon per Pi configuration namespace (`$PI_CODING_AGENT_DIR`, default `~/.pi/agent`), under `bpx-endpoints/scheduler/`. Every Pi process, terminal, working directory and session that uses that namespace discovers and reuses the same daemon.
+- Startup races are settled with an exclusive lock file; only one daemon wins and writes `daemon.json` (`0600`). Clients verify the PID **and** the authenticated health endpoint, so PID reuse and stale state files can't fool them.
+- There is no TCP listener. The daemon listens on an owner-only (`0600`) Unix socket at `/tmp/bpx-sched-<hash>.sock` (hash of the runtime directory, kept short for the platform socket path limit) or a Windows named pipe `\\.\pipe\bpx-endpoints-<hash>`, and still requires a random 64-character per-instance token on every request. Runtime files live in a `0700` directory; `daemon.log` holds short operational lines only.
+- It exits after a configurable inactivity timeout — `settings.schedulerIdleTimeoutMs` (default 300000 = 5 minutes) or `/endpoints settings` — but never while something is active or waiting. Closing one Pi session does not stop the daemon for the others. A crashed daemon is replaced on the next request (or by a stale-state check), with routes re-registered automatically.
+- No Docker, Redis, database, cloud service, manual daemon start or global npm install. Node.js built-ins only; macOS and Linux use Unix sockets, Windows uses a named pipe. Aggregate counters and bounded wait samples persist in `stats.json` (`0600`) across restarts and idle shutdown; request metadata and bodies are never persisted.
+
+Provider registration is where the queue gets wired in. The managed config, `models.generated.json` and the registered provider keep the **original upstream `baseUrl`** — model compatibility detection, metadata, reasoning maps, headers, auth, tool calling and multimodal inputs stay on the same path. For a fetch-injectable queued profile the extension adds a `streamSimple` hook that hands pi-ai a scheduler-aware `fetch`; the request is rewritten to the daemon's `/proxy/<routeId>/<path>` route, the daemon acquires a slot and forwards the exact path, query string, method, headers and body upstream. For WebSocket/AWS SDK profiles, the hook opens a lease control channel instead and the daemon grants a slot before the native stream starts. Discovery, refresh, health checks and model-list requests keep using the direct upstream URL and never consume an inference slot.
+
+Older pi-ai builds (0.80.x) ignore a custom `fetch` option and call `globalThis.fetch` directly; the hook runs those streams inside an `AsyncLocalStorage` scope that redirects only calls made by that queued provider stream, so the same implementation works on pi 0.80+ and current pi releases. Loopback proxy traffic itself uses `node:http`, not undici, so Pi's default 5-minute HTTP idle timeout can't kill a request that is legitimately waiting in the local queue. The adapter timeout passed into the provider is extended by `queueTimeoutMs` for the same reason; local waiting is governed by the queue timeout.
+
+A slot is acquired before the request body is read and released only when the upstream response finishes completely — headers, body and the end of an SSE stream. A client abort or disconnect (including a killed Pi process) closes the proxy connection, which aborts the upstream request and frees the slot; a queued request canceled before dispatch never reaches the provider. Streaming is piped with backpressure, never buffered whole. Only requests that hold an active slot buffer their body (so a 429 can be replayed); waiting requests stay paused in the client socket. The default active-body cap is 128 MB per request; override with `BPX_SCHEDULER_MAX_BODY_BYTES` for larger multimodal bodies.
+
+### Concurrency groups
+
+`concurrencyGroup` is the shared budget key. Two endpoints that name the same group share one active-request pool even if they have different ids, model ids or API keys. The default is the endpoint id, so separate endpoints stay independent by default. Raw API keys are never used as identifiers.
+
+If two enabled profiles share a group but disagree on settings, nothing silently multiplies capacity: `/endpoints doctor` and `/endpoints queue doctor` report the conflict, and the scheduler runs with conservative limits (`maxConcurrent`, `maxQueueSize`, `queueTimeoutMs`, `maxRetries` take the minimum, `retryOnBusy` requires every member to allow it, `retryDelayMs` takes the maximum, and mixed strategies resolve to `fifo`).
+
+### Scheduling strategies
+
+- **`fifo`** (default): waiting requests dispatch in arrival order. A 429 retry returns to the front of the waiting queue after the group cooldown.
+- **`round-robin`**: waiting requests are grouped into lanes by session id (falling back to client PID, then a single anonymous lane). Each lane gets a turn, while requests inside one lane stay FIFO. A 429 retry returns its lane to the front after the cooldown. Lane identity is best-effort metadata from the client — in-process subagents that share a session id share one lane.
+
+Queue size, timeout budgets, cancellation and capacity accounting are identical for both strategies.
+
+### 429 handling
+
+The daemon inspects non-2xx `429` responses before forwarding them and classifies them: concurrent stream exhaustion (`stream is busy`, `too many concurrent`), rate limits, tokens/requests per minute, quota, billing and auth failures.
+
+- Transient concurrency/rate-limit 429s requeue the request with a bounded retry count, exponential backoff with jitter, and a group-wide cooldown so several Pi processes don't stampede the provider in lockstep.
+- `Retry-After` and `retry-after-ms` headers are respected when present (seconds or HTTP date); the group waits at least that long.
+- If retries are exhausted or the error looks permanent (monthly/daily quota, billing, insufficient credits, invalid key), the original 429 response is forwarded unchanged. Genuine quota and billing failures are never hidden behind the queue.
+- Retries only happen before any response bytes reach the client. Once streaming content has started it is never automatically replayed.
+- Lease mode reports pre-output stream errors to the daemon; the same classification/requeue/cooldown policy applies using the error text, and quota/billing/auth wording still passes through.
+- Adapter/SDK retries are explicitly disabled (`maxRetries: 0`) for queued providers so the scheduler's attempt count is the real upstream count; Pi's own agent-level auto-retry still applies after a forwarded error, bounded by Pi's settings.
+
+### Supported transports
+
+Queueing works in two modes:
+
+**Proxy mode** — pi-ai adapters that accept an injectable `fetch`: `openai-completions`, `openai-responses`, `anthropic-messages`, `azure-openai-responses`, `mistral-conversations`, `google-generative-ai` and `google-vertex`. Paths, query strings, status codes, SSE frames, tool-call deltas and usage metadata pass through untouched.
+
+**Lease mode** — transports that cannot take a custom fetch: `openai-codex-responses` (WebSocket) and `bedrock-converse-stream` (AWS SDK). The wrapper opens a long-lived lease control channel to the daemon. The daemon grants a slot through the same queue engine, strategy and cooldown policy, then the client starts the native stream:
+
+- The control channel stays open for the whole stream. If the client process dies or its connection drops, the daemon releases the slot immediately; if the daemon dies, the client aborts the native stream instead of running unaccounted.
+- Scheduler cancel writes a `canceled` line on the control channel; the wrapper aborts the native stream and releases the slot.
+- An error before any streamed output is reported to the daemon as a possible 429. Concurrency/rate-limit text requeues through the scheduler with cooldown and bounded retries; plain `retry after` hints in the error text are honored. Quota, billing and auth errors pass through unchanged and are never retried. Output already streamed is never replayed.
+- Lease-profile reasoning-effort probes are skipped with an info message; `/endpoints test` uses the lease wrapper, so test messages share the same slot budget.
+
+Any transport not listed above (currently `pi-messages`) is refused, not quietly bypassed: queued profile produces a `queue_unsupported_transport` error in `/endpoints doctor` and refresh, and the generated provider is omitted.
+
+### Mixed APIs on one profile
+
+Per-model `api` overrides are supported while queueing is on. After generated and custom config merge, a queued profile with models on more than one API is expanded into physical provider registrations, one per API:
+
+- The profile's configured API keeps the original provider id (`baudwell`).
+- Other APIs register as deterministic aliases (`baudwell--openai-responses`, `baudwell--anthropic-messages`).
+- Every physical registration keeps the logical profile's queue settings, `concurrencyGroup` and resolved auth/URL, so mixed APIs share one slot budget.
+- Model selection shows alias providers with a `(api)` suffix; models stay editable through the original profile.
+- Refresh, disable, delete and rename register the current physical set and unregister stale aliases.
+- A derived id collision (`queue_provider_id_collision`) blocks that profile's generation rather than overwriting another provider.
+- Every model API must be proxy- or lease-supported; an unsupported per-model API blocks the profile with `queue_unsupported_transport`.
+
+Per-model `baseUrl` overrides are stripped from generated config as before; provider-level `baseUrl` is used for the route.
+
+### Cross-provider fallback
+
+Fallback is explicit opt-in per profile. Add a `fallback` block to the managed profile:
+
+```json
+"fallback": {
+  "enabled": true,
+  "targets": ["backup/claude-sonnet-4-5", { "provider": "backup", "model": "gpt-4.1" }]
+}
+```
+
+- Targets are ordered `provider/model` strings (or `{ provider, model }` objects), max 16, resolved after provider registration. A missing/unsupported target emits `fallback_target_missing` or `fallback_target_unresolved` and is skipped; the primary provider still works.
+- Fallback happens only after a classified transient failure before any output is forwarded: concurrency-busy, rate-limit/TPM, 429/5xx, overloaded, timeout, network reset/refused/DNS. Auth, quota, billing, invalid key, cancellation and unknown non-transient errors never fall back.
+- Streaming output is forwarded immediately; once any content event is forwarded the source error is passed through and no fallback is attempted.
+- The source stream is fully drained — including its queue lease/proxy slot release — before the next target starts. Source and target slots are never held at once.
+- Each target uses its own resolved `apiKey`, `headers`, base URL and (if queued) its own queue wrapper/group. Source `authorization`/headers/`fetch` are stripped before the target receives the request. Target credentials resolve per attempt (so rotating an env var/command takes effect without restart); resolved secrets stay in memory only.
+- One overall `timeoutMs` budget is shared across attempts (each attempt gets the remaining time); duplicate target labels are skipped and targets are never nested (a target's own fallback list is ignored during this attempt).
+- Targets whose `input` lacks `image` are skipped for image contexts; an obviously oversized context is skipped by a conservative token estimate. Tool-call compatibility is not pre-validated beyond Pi's normal adapter behavior.
+- Successful target events carry the target provider/model and usage in Pi's normal done/event stream. A missing target or exhausted attempts forwards the error; there is no silent provider switch.
+
+### Remote coordinator (cross-user / cross-machine)
+
+The local daemon is per agent dir. For concurrency limits shared across machines or OS users, run the separate coordinator-owned proxy: `bpx-coordinator` owns route definitions, admin limits, client ACLs and all upstream connections. Clients send inference over authenticated TLS; the coordinator enforces hard concurrency even across network partitions because disconnected clients have no direct upstream path.
+
+Client profile config uses `queue.coordinator` instead of local route registration:
+
+```json
+"queue": {
+  "enabled": true,
+  "queueTimeoutMs": 600000,
+  "coordinator": {
+    "url": "https://coordinator.example:8443",
+    "routeId": "baudwell",
+    "token": "$BPX_COORDINATOR_TOKEN",
+    "caFile": "/path/to/private-ca.pem"
+  }
+}
+```
+
+`token` supports the same `$VAR` / `!command` resolution as other secrets; `caFile` is optional for a private/self-signed CA. Non-loopback coordinator URLs must use `https:`; loopback HTTP is allowed only for local testing. Coordinator profiles use proxy-mode APIs only; WebSocket/AWS SDK lease transports are refused with `queue_unsupported_transport` rather than bypassing the coordinator. Local queue policy fields are not used to register remote limits; the coordinator's admin route policy wins (keep client `queueTimeoutMs` at least as large as the coordinator route timeout so the adapter timeout padding covers the wait). Local `concurrencyGroup` conflict warnings are skipped for coordinator profiles.
+
+Server config (must be mode `0600`):
+
+```json
+{
+  "version": 1,
+  "host": "0.0.0.0",
+  "port": 8443,
+  "tls": { "certFile": "/etc/bpx/cert.pem", "keyFile": "/etc/bpx/key.pem" },
+  "routes": [
+    {
+      "id": "baudwell",
+      "upstreamBaseUrl": "https://baudwell.com/v1",
+      "groupId": "baudwell-main",
+      "allowedMethods": ["POST"],
+      "allowedPaths": ["/v1/chat/completions", "/v1/responses"],
+      "policy": { "maxConcurrent": 1, "maxQueueSize": 64, "queueTimeoutMs": 600000, "strategy": "fifo", "retryOnBusy": true, "maxRetries": 3, "retryDelayMs": 5000 },
+      "headers": { "authorization": "Bearer $BPX_UPSTREAM_KEY" }
+    }
+  ],
+  "clients": [
+    { "id": "gabi-laptop", "tokenSha256": "<sha256 hex>", "routes": ["baudwell"], "groups": ["baudwell-main"] },
+    { "id": "ops", "token": "a-long-random-token-here", "admin": true, "routes": ["*"], "groups": ["*"] }
+  ]
+}
+```
+
+Run `bpx-coordinator --config /etc/bpx/coordinator.json` (or set `BPX_COORDINATOR_CONFIG`). TLS is mandatory unless `host` is loopback and `allowInsecureLoopback: true`; upstream URLs must also be HTTPS unless loopback with `allowInsecureLoopback` (for local testing). Each route requires explicit `allowedPaths` (exact paths or a trailing `/*` prefix) and defaults `allowedMethods` to `["POST"]`; other methods/paths are rejected before queuing. Client tokens are stored hashed in memory; config file permissions are checked. `routes`/`groups` ACLs gate every proxy request; `admin: true` gates `/v1/status` and `/v1/admin/{pause,resume,clear,reset-stats}`. Normal clients cannot register routes, change limits or read status. `/v1/health` returns only protocol/pid/start-time. Admin route `headers` are merged over client headers (server-side provider credentials can stay off clients); reserved transport/control headers are rejected and `$VAR` references in route header values resolve from the coordinator process environment (missing variables fail config load without printing values). The coordinator sees request paths, headers (including any client-supplied provider credentials) and bodies because it owns the upstream connection; terminate TLS and run it on a trusted host. Aggregate queue counters and bounded wait samples persist to `statsFile` (default `coordinator-stats.json` beside the config file; `0600`, no prompts/bodies/headers/upstream URLs) periodically and on graceful shutdown; `POST /v1/admin/reset-stats` clears them. Config changes require restart. Clients fail closed when the coordinator is unreachable; they never fall back to a local daemon. Client health checks and TCP/TLS connection setup are time-bounded; queued inference requests have no fixed response-header cap and are governed by the request's queue and upstream timeouts. Request bodies are capped at 128MB while streaming with cancellation. A failed forced `statsFile` write is logged with only the error name/code and makes `reset-stats` answer `500 stats_persist_failed` instead of claiming the reset can survive a restart.
+
+### Subagents and bypass paths
+
+Every path that goes through Pi's `modelRegistry.streamSimple` with a provider config that carries the queued hook hits the scheduler:
+
+- Independent Pi processes (separate terminals, `pi -e`, spawned subagent CLIs) load the extension and share the same daemon.
+- Subagent implementations that replay or reuse the parent's registered provider config inherit the hook. `@gotgenes/pi-subagents` copies every runtime provider config via `inheritRegisteredProviders`; `@nicknisi/pi-shared` either reuses the parent `ModelRuntime` or replays registered configs.
+- Real `AgentSession` parent → child → grandchild sessions (separate Pi `ModelRegistry` instances carrying the same queued provider config) are exercised against a hard-limit-1 mock, along with the actual `@gotgenes/pi-subagents` `inheritRegisteredProviders` function and lease/proxy wrapper tests. When `@gotgenes/pi-subagents` and a compatible managed Pi are installed, a real `pi -p` test dispatches three sibling subagents from a tool and proves two children queue behind the active one in the shared daemon. Plugin-specific registry bypasses remain outside the extension's control.
+- Subagents or tools that bypass Pi's model registry/provider registration are not covered.
+
+Known bypasses, documented rather than hidden:
+
+- Discovery `GET /models` (and discovery URL probing) is a direct upstream call by design and does not consume an inference slot. Reasoning-effort probes and `/endpoints test` POSTs *are* inference requests and now go through the queue when the profile has queueing enabled; if the scheduler can't start they fail locally instead of falling back to a direct POST.
+- Extensions or tools that call an external CLI (Codex CLI, Claude CLI) or make their own HTTP requests outside Pi's model registry/`pi-ai` are outside BPX Endpoints' reach. Configure or queue those at the CLI/gateway level.
+- External transports not in proxy or lease mode (`pi-messages`). Discovery GETs and non-inference calls stay direct by design.
+
+### TUI controls
+
+In `/endpoints`, edit an endpoint and open **Queue & Concurrency**. It holds the same nine settings as the JSON block. While an endpoint is enabled, the list shows compact live state after the usual metadata — e.g. `1/1 active · 4 queued`, with `paused` or `cooldown` when relevant. The endpoint list polls the daemon every couple of seconds and redraws only when counts change, so it doesn't flicker.
+
+`/endpoints queue` opens a detailed read-only view with per-group active/waiting counts, queue positions, model, request age and wait time, client PID, Pi session id where available, project basename where safely available, retry count, cooldown, completed/failed/canceled/timed-out counts, upstream 429 count, retry count, and average/p95 queue wait. It never shows prompts, completions, API keys or request headers.
+
+`pause` stops dispatching new requests without touching active ones. `clear` only cancels pending requests and asks for confirmation. `cancel` on an active request asks explicitly before aborting the upstream stream; canceling a queued request is immediate.
+
+### Profiles that match real plans
+
+These are starting points, not hardcoded provider policy:
+
+```json
+{
+  "profiles": {
+    "baudwell": {
+      "queue": { "enabled": true, "maxConcurrent": 1, "concurrencyGroup": "baudwell-main" }
+    },
+    "kourier-pro": {
+      "queue": { "enabled": true, "maxConcurrent": 3, "concurrencyGroup": "kourier-pro" }
+    },
+    "openscale-plus": {
+      "queue": { "enabled": true, "maxConcurrent": 4, "concurrencyGroup": "openscale-plus" }
+    },
+    "local-qwen": {
+      "queue": {
+        "enabled": true,
+        "maxConcurrent": 2,
+        "concurrencyGroup": "local-qwen",
+        "retryOnBusy": true,
+        "maxRetries": 2,
+        "retryDelayMs": 1000
+      }
+    }
+  }
+}
+```
+
+For a self-hosted inference box, pick `maxConcurrent` from a quick benchmark — batches the GPU handles without queuing at the server — instead of guessing. If two aliases front the same purchase or box, put them in the same `concurrencyGroup`.
+
+### Disable, recover, troubleshoot
+
+To disable queueing for one endpoint, set `queue.enabled: false` (or toggle it off in the editor) and save/refresh. For all endpoints, remove the `queue` blocks or turn each off; the next registration uses the untouched legacy provider path.
+
+- **Scheduler won't start**: check `/endpoints queue doctor` and `~/.pi/agent/bpx-endpoints/scheduler/daemon.log` (path honours `PI_CODING_AGENT_DIR`). Ensure Node.js 22.19+ is on `PATH`, or set `BPX_SCHEDULER_NODE` to a Node 22.19+ binary if Pi is a bundled binary. A missing/non-executable `BPX_SCHEDULER_NODE` now fails immediately with that path named instead of waiting out the startup timeout.
+- **Stale daemon state**: `daemon.json` pointing at a dead PID is detected by PID + authenticated health checks; the next request replaces it. `doctor` warns with `queue_stale_daemon`. Once the daemon has exited (or `daemon.json` is absent), removing `bpx-endpoints/scheduler/` is safe. Do not delete the scheduler directory while a daemon is running: that can orphan the process and create two uncoordinated pools.
+- **Requests waiting forever**: check `/endpoints queue status`; the per-request queue timeout is `queueTimeoutMs`. Pause a group if a provider is enforcing an unexpected limit; clear pending requests or cancel the active id from the detailed view. `doctor` flags requests active over 15 minutes as stalled. Three different timers apply: queue wait (`queueTimeoutMs`, default 10 min, answers 504), request-body upload (`BPX_SCHEDULER_UPLOAD_TIMEOUT_MS`, default 120s, starts only after dispatch, answers 408), and upstream inactivity after dispatch (`BPX_SCHEDULER_UPSTREAM_IDLE_MS`, default 30 min, 0 disables, answers/destroys on 504 `upstream_timeout`). Daemon env overrides take effect on its next start.
+- **429 storm**: verify the provider really allows `maxConcurrent`; aliases sharing one purchase belong in one `concurrencyGroup`. Quota/billing 429s are shown as-is and not retried.
+- **Mixed Chat Completions and Responses models at one provider**: use one queued profile with per-model `api` overrides. Registration expands them into `profile` + `profile--<api>` provider aliases sharing the profile's queue group. Pick the alias provider for the secondary-API models; editing stays under the original profile. Separate profiles with a shared `concurrencyGroup` remain supported too.
+- **Unsupported transport**: switch off `pi-messages` or disable the queue; provider generation is blocked rather than bypassing the limit. Proxy and lease APIs can share a `concurrencyGroup`.
+- **Lease stream cancelled or daemon restarted**: scheduler cancel aborts the native stream within a couple of seconds; a daemon crash closes the control channel and the client aborts the stream rather than reconnecting unqueued. Retry manually or let Pi's bounded agent retry handle it.
+- **Bypass warning**: `queue_registration_bypassed` means a queued profile isn't wrapped in this session — refresh the endpoint or check `/endpoints doctor`.
+- **Different agent dirs**: the daemon is shared per Pi config namespace. Two processes using different `PI_CODING_AGENT_DIR` values intentionally run separate daemons and separate concurrency pools; point them at the same agent dir to share a limit.
+- **Crash recovery**: if the daemon dies, the next request starts a replacement. In-flight streams and already-queued requests from the dead daemon are not preserved; the client retries only requests that never had response bytes and whose body is replayable.
+- **Orphaned daemon**: the daemon exits after `schedulerIdleTimeoutMs` (default 5 minutes) with active/waiting zero. Check `/endpoints queue status` before killing anything: only stop/kill the PID in `daemon.json` after active and waiting are zero. Killing it while requests are active aborts those requests. State is rebuilt on demand. `BPX_SCHEDULER_IDLE_MS` overrides the idle timeout for manually launched/advanced setups.
+
+### Security and privacy
+
+The scheduler is a local service for the current OS user, not a network listener. It listens only on an owner-only (`0600`) Unix socket or Windows named pipe, requires the per-instance token from `daemon.json` (`0600` in a `0700` directory), and only forwards to upstream roots registered through that authenticated control API, restricted to each route's base path with traversal rejected. Before sending provider credentials the client asks the listener to prove it knows the daemon token via an HMAC challenge-response. This rejects a stale cached socket path reused by another local listener instead of sending headers or bodies to it. Challenge and proxy request use separate local connections, so this is a stale-address check rather than a connection-bound attestation; the token still gates every proxy and control request, and the same OS user could read `daemon.json` anyway. Lease mode never sends provider credentials through the daemon: the client opens the native WebSocket/AWS stream itself and only the control channel carries route/metadata. The proxy never follows redirects, so provider credentials can't be forwarded to another host. `x-bpx-*` request metadata (model, PID, session, project) is stripped before upstream forwarding; credentials and custom headers are forwarded only to the registered upstream and never written to logs, state files, queue snapshots or diagnostics. Request bodies and model responses are never written to disk.
+
+### Known limitations
+
+- Cross-provider fallback is opt-in and explicit; it never switches silently. Tool/context compatibility is only conservatively checked (images and rough context size), not model-behaviorally validated. GPU provisioning and a web dashboard remain separate features.
+- Strategies are `fifo` and `round-robin`; priority/deadline strategies are not implemented. Transient 429 retries return to the front of the queue (or their lane's front in round-robin) and impose a group cooldown. Mixed strategies in one group resolve to `fifo` with a conflict warning.
+- Mixed-API queued profiles expose derived provider ids (`profile--api`) for secondary APIs, so secondary models appear under a different provider name in Pi's model picker. Provider-id collisions block that profile's generation instead of silently merging. Real plugin-dispatched nested sessions are tested when `@gotgenes/pi-subagents` and a compatible managed Pi are installed locally (the test skips otherwise). Cross-user/cross-machine coordination uses the separate coordinator-owned proxy above, not the local daemon; the coordinator is not HA and requires restart to load config changes, though aggregate stats persist across restarts.
+- Lease mode (`openai-codex-responses`, `bedrock-converse-stream`) classifies 429-style stream errors from error text, not HTTP headers; it parses plain `retry after Ns/ms` text when present, and routes without recognizable rate-limit wording are forwarded without scheduler retry. Proxy-mode 429 handling keeps full status/header/body classification.
+- Active leases are tracked by an open local control channel; a killed client process frees its slot immediately. A daemon crash aborts the client stream rather than resuming it; the next request starts a fresh daemon and re-registers routes.
+- Queue stats are persisted as aggregate counters and bounded wait samples in `bpx-endpoints/scheduler/stats.json` (`0600`) and survive daemon restarts and idle shutdown. They contain no prompts, bodies, credentials, headers, model ids, session/project metadata or upstream URLs; group ids (often endpoint ids) and aggregate counters/wait samples are stored. Flushes happen every second while counts change and on graceful shutdown; a hard kill can lose up to the last second. `/endpoints queue reset-stats` clears live and persisted counters. Wait samples are capped at the latest 1000 per group, so avg/p95 reflect that bounded window. Old group ids stay in the stats file until reset or deleted with the scheduler directory while idle.
+- Active-request queue metadata (session/project) is best-effort: in-process subagents inherit the parent process/session metadata where Pi doesn't expose a child id.
+- The local scheduler is per OS user and per `PI_CODING_AGENT_DIR` namespace; the remote coordinator shares limits across those boundaries.
+- Discovery GETs (model list, refresh URL probing) bypass slots by design; inference POSTs from test messages and reasoning probes queue when enabled. Tools that bypass Pi's model registry / `pi-ai` (external CLIs, direct HTTP) are outside this layer.
+- Timeouts: queue wait defaults to 10 minutes (`queueTimeoutMs`, 504); body upload defaults to 120 seconds (`BPX_SCHEDULER_UPLOAD_TIMEOUT_MS`, 408); upstream inactivity defaults to 30 minutes (`BPX_SCHEDULER_UPSTREAM_IDLE_MS`, 0 disables). Override via daemon environment; changes apply when the daemon next starts.
+- Dispatched request bodies are buffered in memory for 429 replay (default cap 128 MB, `BPX_SCHEDULER_MAX_BODY_BYTES`); responses stream and are never buffered whole.
+- Crash recovery means the next request can start a replacement daemon; it does not resume interrupted streams or queued requests from the failed daemon.
+- Local transport uses Unix sockets on macOS/Linux and named pipes on Windows with token auth plus a stale-address HMAC check. Linux CI covers Node 22/24; a Windows Node 22 CI job covers the named-pipe path and coordinator tests. Local macOS verification cannot replace the Windows runner; its first CI run is the Windows proof.
+- Automated subagent coverage includes real parent/child/grandchild `AgentSession` instances with separate model registries, the actual `@gotgenes/pi-subagents` provider-inheritance function, and (when the plugin and a managed Pi are installed) a real Pi `-p` run where a tool spawns three concurrent plugin subagents that serialize through one endpoint slot. Plugin-dispatched coverage skips in environments without the plugin. Coordinator tests cover TLS auth, route/group ACLs, method/path limits, admin-only status/control, header stripping, shared serialization, stats persistence, config validation and queued profile attachment. Packed-tarball smoke (`npm run smoke:pack`) extracts the published package and exercises the coordinator bin, daemon idle start and executable bits on Linux/macOS.
 
 ## Discovery, metadata, and refresh
 
@@ -105,6 +373,7 @@ Managed config lives in a single flat file at `~/.pi/agent/bpx-endpoints.json` (
 | `models.generated.json` | Generated pi `models.json`-shaped config |
 | `models.custom.json` | Unrestricted override layer, merged after the generated config |
 | `models.dev.json` | Local models.dev catalog cache |
+| `scheduler/` | Runtime state for the optional queue daemon: `daemon.json` (socketPath, token, pid, `0600`), locks, `daemon.log`, `stats.json` (aggregate counters and wait samples only, `0600`); the socket itself lives at `/tmp/bpx-sched-<hash>.sock` or a Windows named pipe; safe to remove runtime state when idle |
 
 The config directory is created `0700`; extension-owned JSON files are written `0600`. The extension never writes to pi's native `~/.pi/agent/models.json` — that file stays yours.
 
@@ -119,6 +388,10 @@ On first run, existing state migrates automatically (from `bpx-endpoints/config.
 | Invalid `models.custom.json` | Ignored with a warning; generated endpoints still register |
 | Invalid `bpx-endpoints.json` | Already-generated endpoints still register, but edit/refresh enter recovery until fixed; `/endpoints settings` refuses to open over a broken file rather than overwrite it |
 | Unresolved API protocol | The affected endpoint is invalid — not generated, not registered, no silent fallback |
+| Queue enabled on an unsupported transport (e.g. `pi-messages`) | Error `queue_unsupported_transport`; provider not generated so limits can't be bypassed silently. Proxy and lease transports are supported |
+| Scheduler daemon down | The next queued request starts/replaces it and re-registers routes; doctor reports stale state |
+| Queue full / queue timeout | Local `429 queue_full` / `504 queue_timeout` JSON error; nothing forwarded upstream |
+| Provider busy 429 | Bounded requeue + cooldown honoring `Retry-After` in proxy mode or `retry after` text in lease mode; permanent quota/billing 429 passed through unchanged |
 
 ## Development
 

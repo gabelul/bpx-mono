@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { loadJsonConfig, saveJsonConfig, validateConfig } from "@juicesharp/rpiv-config";
 import { type Static, type TObject, Type } from "typebox";
 import { Value } from "typebox/value";
+import { normalizeQueueConfig } from "./queue-config.js";
 import type { EndpointProfile, ManagedConfig } from "./types.js";
 
 // ---------------------------------------------------------------------------
@@ -48,6 +49,45 @@ const ModelPolicySchema = Type.Object(
 	{ additionalProperties: true },
 );
 
+const CoordinatorSchema = Type.Object(
+	{
+		url: Type.Optional(Type.String()),
+		routeId: Type.Optional(Type.String()),
+		token: Type.Optional(Type.String()),
+		caFile: Type.Optional(Type.String()),
+	},
+	{ additionalProperties: true },
+);
+
+const QueueSchema = Type.Object(
+	{
+		enabled: Type.Optional(Type.Boolean()),
+		maxConcurrent: Type.Optional(Type.Integer({ minimum: 1 })),
+		maxQueueSize: Type.Optional(Type.Integer({ minimum: 0 })),
+		queueTimeoutMs: Type.Optional(Type.Integer({ minimum: 1 })),
+		strategy: Type.Optional(Type.String()),
+		concurrencyGroup: Type.Optional(Type.String()),
+		retryOnBusy: Type.Optional(Type.Boolean()),
+		maxRetries: Type.Optional(Type.Integer({ minimum: 0 })),
+		retryDelayMs: Type.Optional(Type.Integer({ minimum: 0 })),
+		coordinator: Type.Optional(CoordinatorSchema),
+	},
+	{ additionalProperties: true },
+);
+
+const FallbackTargetSchema = Type.Union([
+	Type.String(),
+	Type.Object({ provider: Type.String(), model: Type.String() }, { additionalProperties: true }),
+]);
+
+const FallbackSchema = Type.Object(
+	{
+		enabled: Type.Optional(Type.Boolean()),
+		targets: Type.Optional(Type.Array(FallbackTargetSchema)),
+	},
+	{ additionalProperties: true },
+);
+
 const EndpointProfileSchema = Type.Object(
 	{
 		id: Type.Optional(Type.String()),
@@ -62,6 +102,8 @@ const EndpointProfileSchema = Type.Object(
 		parameterSourceSelections: Type.Optional(Type.Record(Type.String(), Type.String(), { additionalProperties: true })),
 		modelOverrides: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { additionalProperties: true })),
 		reasoningEfforts: Type.Optional(Type.Array(Type.String())),
+		queue: Type.Optional(QueueSchema),
+		fallback: Type.Optional(FallbackSchema),
 	},
 	{ additionalProperties: true },
 );
@@ -70,6 +112,7 @@ const SettingsSchema = Type.Object(
 	{
 		staleReminder: Type.Optional(Type.Boolean()),
 		staleReminderDays: Type.Optional(Type.Integer({ minimum: 1 })),
+		schedulerIdleTimeoutMs: Type.Optional(Type.Integer({ minimum: 1000 })),
 	},
 	{ additionalProperties: true },
 );
@@ -128,6 +171,8 @@ export function normalizeProfile(input: {
 	parameterSourceSelections?: Record<string, string>;
 	modelOverrides?: EndpointProfile["modelOverrides"];
 	reasoningEfforts?: string[];
+	queue?: unknown;
+	fallback?: unknown;
 }): EndpointProfile {
 	const profile: EndpointProfile = {
 		id: input.id,
@@ -152,6 +197,8 @@ export function normalizeProfile(input: {
 		parameterSourceSelections: input.parameterSourceSelections,
 		modelOverrides: input.modelOverrides,
 		reasoningEfforts: input.reasoningEfforts && input.reasoningEfforts.length > 0 ? normalizeModelIds(input.reasoningEfforts) : undefined,
+		...(input.queue !== undefined ? { queue: normalizeQueueConfig(input.queue, input.id) } : {}),
+		...(input.fallback !== undefined ? { fallback: normalizeFallbackConfig(input.fallback, input.id) } : {}),
 	};
 	validateProfile(profile);
 	return profile;
@@ -197,6 +244,8 @@ export function parseManagedConfig(value: unknown): ManagedConfig {
 			parameterSourceSelections: raw.parameterSourceSelections,
 			modelOverrides: raw.modelOverrides as EndpointProfile["modelOverrides"],
 			reasoningEfforts: raw.reasoningEfforts,
+			queue: raw.queue,
+			fallback: raw.fallback,
 		});
 	}
 
@@ -223,6 +272,36 @@ function validateProfile(profile: EndpointProfile): void {
 	) {
 		throw new Error(`profiles.${profile.id}.discovery.modelIds must be a non-empty array of non-empty strings`);
 	}
+}
+
+function normalizeFallbackConfig(input: unknown, profileId: string): { enabled: boolean; targets: Array<{ provider: string; model: string }> } {
+	if (!isRecord(input)) throw new Error(`Profile ${profileId}: fallback must be an object`);
+	if (input.enabled !== undefined && typeof input.enabled !== "boolean") throw new Error(`Profile ${profileId}: fallback.enabled must be a boolean`);
+	const rawTargets = input.targets;
+	if (!Array.isArray(rawTargets)) throw new Error(`Profile ${profileId}: fallback.targets must be an array`);
+	if (rawTargets.length > 16) throw new Error(`Profile ${profileId}: fallback.targets supports at most 16 targets`);
+	const targets: Array<{ provider: string; model: string }> = [];
+	const seen = new Set<string>();
+	for (const raw of rawTargets) {
+		let provider = "";
+		let model = "";
+		if (typeof raw === "string") {
+			const slash = raw.indexOf("/");
+			if (slash <= 0 || slash === raw.length - 1) throw new Error(`Profile ${profileId}: fallback target "${raw}" must use provider/model format`);
+			provider = raw.slice(0, slash).trim();
+			model = raw.slice(slash + 1).trim();
+		} else if (isRecord(raw)) {
+			provider = typeof raw.provider === "string" ? raw.provider.trim() : "";
+			model = typeof raw.model === "string" ? raw.model.trim() : "";
+		}
+		if (!provider || !model) throw new Error(`Profile ${profileId}: every fallback target needs non-empty provider and model`);
+		if (/[\u0000-\u001f]/.test(provider) || /[\u0000-\u001f]/.test(model)) throw new Error(`Profile ${profileId}: fallback target contains control characters`);
+		const key = `${provider}\n${model}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		targets.push({ provider, model });
+	}
+	return { enabled: input.enabled === undefined ? targets.length > 0 : input.enabled, targets };
 }
 
 function normalizeModelIds(modelIds: string[]): string[] {

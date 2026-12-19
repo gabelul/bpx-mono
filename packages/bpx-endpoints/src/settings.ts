@@ -86,6 +86,10 @@ function buildSettingsMenu(config: ManagedConfig): SelectItem[] {
 			value: "settings.staleReminderDays",
 			label: `Stale reminder days: ${settings?.staleReminderDays ?? 7}`,
 		},
+		{
+			value: "settings.schedulerIdleTimeoutMs",
+			label: `Scheduler idle timeout: ${formatIdleMinutes(settings?.schedulerIdleTimeoutMs ?? 300000)}`,
+		},
 		{ value: MENU_DONE, label: "Done" },
 	];
 }
@@ -140,6 +144,14 @@ function buildDaysItems(current: number): SelectItem[] {
 	return items;
 }
 
+function formatIdleMinutes(ms: number): string {
+	const minutes = Math.round(ms / 60000);
+	if (minutes < 60) return `${minutes}m`;
+	const hours = Math.floor(minutes / 60);
+	const rest = minutes % 60;
+	return rest ? `${hours}h ${rest}m` : `${hours}h`;
+}
+
 // ---------------------------------------------------------------------------
 // Status read-out
 // ---------------------------------------------------------------------------
@@ -178,6 +190,7 @@ export async function showEndpointsStatus(ctx: ExtensionContext): Promise<void> 
 		`  config    : ${paths.config}`,
 		`  endpoints : ${profiles.length} configured (${enabled} enabled)`,
 		`  stale     : ${settings?.staleReminder === false ? "off" : "on"}, ${settings?.staleReminderDays ?? 7} days`,
+		`  scheduler : idle timeout ${formatIdleMinutes(settings?.schedulerIdleTimeoutMs ?? 300000)} (queue daemon starts on demand)`,
 		healthLine,
 		`  cache     : ${cache.value ? `${Object.keys(cache.value.profiles).length} profile(s) cached` : cache.error ?? "(empty)"}`,
 		`  generated : ${generated.value ? `${Object.keys(generated.value.providers).length} provider(s)` : generated.error ?? "(empty)"}`,

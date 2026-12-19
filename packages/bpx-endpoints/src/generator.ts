@@ -1,4 +1,5 @@
 import { generatedDefaultModel } from "./candidates.js";
+import { detectQueueGroupConflicts, queueTransportDiagnostic, resolveEndpointQueueConfig } from "./queue-config.js";
 import { buildReasoningModel, CANONICAL_THINKING_LEVEL_MAP, isCompleteThinkingLevelMap, migrateLegacyReasoningCache, nearestEffortMap, REASONING_EVIDENCE_TTL_MS, supportedEffortsFromResult, PI_THINKING_LEVELS } from "./reasoning.js";
 import type { CachedModel, DoctorIssue, ManagedConfig, ModelConfig, ModelsConfig, EndpointProfile, ReasoningProbeResult, RuntimeCapabilities } from "./types.js";
 
@@ -12,6 +13,13 @@ export function generateModelsConfig(
 
   for (const profile of Object.values(managed.profiles)) {
     if (!profile.enabled) continue;
+    if (resolveEndpointQueueConfig(profile)) {
+      const transportIssue = queueTransportDiagnostic(profile.api);
+      if (transportIssue) {
+        issues.push({ level: "error", code: "queue_unsupported_transport", profileId: profile.id, message: `Endpoint ${profile.id}: ${transportIssue} Provider not generated so requests cannot silently bypass the configured queue.` });
+        continue;
+      }
+    }
     if (!runtime.adapters.includes(profile.api)) {
       issues.push({ level: "error", code: "api_unresolved", profileId: profile.id, message: `Endpoint ${profile.id} api ${profile.api} cannot be resolved by this Pi runtime.` });
       continue;
@@ -22,6 +30,19 @@ export function generateModelsConfig(
     const reasoning = migrateLegacyReasoningCache(profileCache?.reasoning);
     const built = buildModelsForProfile(profile, profileCache?.models ?? {}, profile.api, managed.modelOverrides ?? {}, reasoning);
     const models = built.models;
+    if (resolveEndpointQueueConfig(profile)) {
+      const unsupported = models.find((model) => queueTransportDiagnostic(model.api ?? profile.api) !== undefined);
+      if (unsupported) {
+        const modelApi = unsupported.api ?? profile.api;
+        issues.push({
+          level: "error",
+          code: "queue_unsupported_transport",
+          profileId: profile.id,
+          message: `Endpoint ${profile.id} model ${unsupported.id}: ${queueTransportDiagnostic(modelApi)} Provider not generated so requests cannot silently bypass the configured queue.`,
+        });
+        continue;
+      }
+    }
     if (models.length === 0) {
       issues.push({ level: "warning", code: "no_models_generated", profileId: profile.id, message: `Endpoint ${profile.id} has no models to generate.` });
       continue;
@@ -46,6 +67,14 @@ export function generateModelsConfig(
     };
   }
 
+  for (const conflict of detectQueueGroupConflicts(Object.values(managed.profiles))) {
+    issues.push({
+      level: "warning",
+      code: "queue_group_conflict",
+      profileId: conflict.profileIds[0],
+      message: `Concurrency group ${conflict.group} has conflicting queue settings across ${conflict.profileIds.join(", ")}: ${conflict.messages.join("; ")}. Capacity will not multiply — the scheduler uses maxConcurrent=${conflict.effectivePolicy.maxConcurrent} and conservative limits.`,
+    });
+  }
   return { config: output, issues };
 }
 

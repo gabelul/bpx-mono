@@ -111,8 +111,13 @@ jobs:
           package-manager-cache: false
 
       - run: npm install
+      - run: npm run build:daemon --workspace @booplex/bpx-endpoints
+      - run: git diff --exit-code -- packages/bpx-endpoints/src/scheduler/daemon.mjs
+      - run: npm run build:coordinator --workspace @booplex/bpx-endpoints
+      - run: git diff --exit-code -- packages/bpx-endpoints/src/coordinator/coordinator.mjs
       - run: npx tsc --noEmit -p packages/bpx-endpoints/tsconfig.json
       - run: npm test --workspace @booplex/bpx-endpoints
+      - run: npm run smoke:pack --workspace @booplex/bpx-endpoints
 
       - name: Publish package
         run: npm publish --workspace @booplex/bpx-endpoints --provenance --access public

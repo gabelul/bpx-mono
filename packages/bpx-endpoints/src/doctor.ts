@@ -1,5 +1,6 @@
 import type { DiscoveryCache, DoctorReport, FileLoadResult, ManagedConfig, ModelsConfig } from "./types.js";
 import { migrateLegacyReasoningCache, supportedEffortsFromResult } from "./reasoning.js";
+import { detectQueueGroupConflicts, queueTransportDiagnostic, resolveEndpointQueueConfig } from "./queue-config.js";
 import type { ReasoningProbeResult } from "./types.js";
 
 export function buildDoctorReport(input: {
@@ -10,11 +11,13 @@ export function buildDoctorReport(input: {
   custom: FileLoadResult<ModelsConfig>;
   runtimeAdapters: string[];
   extraIssues?: DoctorReport["issues"];
+  queueDiagnostics?: Array<{ level: "info" | "warning" | "error"; code: string; message: string; profileId?: string }>;
   now?: Date;
 }): DoctorReport {
   const issues: DoctorReport["issues"] = [];
   const now = input.now ?? new Date();
   for (const issue of input.extraIssues ?? []) pushIssue(issues, issue);
+  for (const diagnostic of input.queueDiagnostics ?? []) pushIssue(issues, diagnostic);
   if (input.managed.missing) pushIssue(issues, { level: "info", code: "config_missing", message: "No bpx-endpoints.json found yet. Run /endpoints to add an endpoint." });
   if (input.managed.error) pushIssue(issues, { level: "error", code: "config_invalid", message: input.managed.error });
   if (input.generated.missing) pushIssue(issues, { level: "info", code: "generated_missing", message: "No models.generated.json found yet. Refresh after adding a profile." });
@@ -50,6 +53,29 @@ export function buildDoctorReport(input: {
         const ageDays = Math.floor((now.getTime() - new Date(cachedProfile.refreshedAt).getTime()) / (24 * 60 * 60 * 1000));
         if (ageDays > staleDays) pushIssue(issues, { level: "info", code: "cache_stale", profileId: profile.id, message: `Profile ${profile.id} was last refreshed ${ageDays}d ago. Run /endpoints refresh ${profile.id}.` });
       }
+      if (resolveEndpointQueueConfig(profile)) {
+        const queueIssue = queueTransportDiagnostic(profile.api);
+        if (queueIssue) {
+          pushIssue(issues, {
+            level: "error",
+            code: "queue_unsupported_transport",
+            profileId: profile.id,
+            message: `Profile ${profile.id}: ${queueIssue}`,
+          });
+        }
+        for (const [modelId, override] of Object.entries(profile.modelOverrides ?? {})) {
+          if (typeof override.api !== "string") continue;
+          const modelIssue = queueTransportDiagnostic(override.api);
+          if (modelIssue) {
+            pushIssue(issues, {
+              level: "error",
+              code: "queue_unsupported_transport",
+              profileId: profile.id,
+              message: `Profile ${profile.id} model ${modelId}: ${modelIssue}`,
+            });
+          }
+        }
+      }
       if (profile.api === "openai-completions" || profile.api === "openai-responses") {
         const evidence = Object.values(migrateLegacyReasoningCache(cachedProfile?.reasoning) ?? ({} as Record<string, ReasoningProbeResult>));
         const failed = evidence.filter((result) => result.error);
@@ -78,6 +104,17 @@ export function buildDoctorReport(input: {
           pushIssue(issues, { level: "warning", code: "parameter_source_missing", profileId: profile.id, message: `Profile ${profile.id} model ${modelId} selected source ${sourceId} no longer exists.` });
         }
       }
+    }
+  }
+
+  if (managed) {
+    for (const conflict of detectQueueGroupConflicts(Object.values(managed.profiles))) {
+      pushIssue(issues, {
+        level: "warning",
+        code: "queue_group_conflict",
+        profileId: conflict.profileIds[0],
+        message: `Concurrency group ${conflict.group} has conflicting queue settings across ${conflict.profileIds.join(", ")}: ${conflict.messages.join("; ")}. Capacity will not multiply — effective maxConcurrent=${conflict.effectivePolicy.maxConcurrent}.`,
+      });
     }
   }
 
