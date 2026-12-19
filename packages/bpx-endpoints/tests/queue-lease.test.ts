@@ -9,7 +9,7 @@ import type { Api, AssistantMessageEventStream, Context, Model, SimpleStreamOpti
 import { attachQueueToProvider, createLeasedStreamSimple, type LeasedStreams } from "../src/queue-runtime.js";
 import { LeaseError, SchedulerRuntime, stopDaemonForTests, type ClientRouteSpec } from "../src/scheduler/client.js";
 import type { SchedulerQueuePolicy } from "../src/scheduler/protocol.js";
-import { getLiveDaemonState, getSchedulerPaths } from "../src/scheduler/state.js";
+import { getLiveDaemonState, getSchedulerPaths, schedulerSocketPath } from "../src/scheduler/state.js";
 import type { EndpointProfile, ProviderConfig } from "../src/types.js";
 import { sleep } from "./helpers/mock-upstream.js";
 
@@ -151,6 +151,16 @@ function collect(stream: AssistantMessageEventStream): Promise<{ events: Array<{
 }
 
 describe("lease-mode scheduler transport", () => {
+	it("builds a valid Windows named-pipe path", () => {
+		const original = process.platform;
+		Object.defineProperty(process, "platform", { value: "win32" });
+		try {
+			expect(schedulerSocketPath("/tmp/bpx-example")).toMatch(/^\\\\\.\\pipe\\bpx-endpoints-[0-9a-f]{24}$/);
+		} finally {
+			Object.defineProperty(process, "platform", { value: original });
+		}
+	});
+
 	it("uses a private local socket and exposes no TCP port", async () => {
 		const agentDir = freshAgentDir();
 		const paths = getSchedulerPaths(agentDir);

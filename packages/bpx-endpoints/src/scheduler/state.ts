@@ -35,7 +35,7 @@ export interface SchedulerPaths {
  */
 export function schedulerSocketPath(dir: string): string {
 	const hash = createHash("sha256").update(dir).digest("hex").slice(0, 24);
-	if (process.platform === "win32") return `\\.\pipe\bpx-endpoints-${hash}`;
+	if (process.platform === "win32") return `\\\\.\\pipe\\bpx-endpoints-${hash}`;
 	const base = existsSync("/tmp") ? "/tmp" : tmpdir();
 	return join(base, `bpx-sched-${hash}.sock`);
 }
