@@ -20,6 +20,22 @@ export interface CostConfig {
   cacheWrite: number;
 }
 
+export interface ModelInputLimits {
+  /** Hard request-body cap in bytes; carried to pi, enforced by client-side guards where configured. */
+  maxRequestBytes?: number;
+  images?: {
+    maxPerMessage?: number;
+    maxPerRequest?: number;
+    resize?: {
+      maxWidth?: number;
+      maxHeight?: number;
+      /** Maximum base64-encoded image payload in bytes. */
+      maxBytes?: number;
+      jpegQuality?: number;
+    };
+  };
+}
+
 export interface ModelConfig {
   id: string;
   name: string;
@@ -33,6 +49,7 @@ export interface ModelConfig {
   maxTokens: number;
   headers?: Record<string, string>;
   compat?: Record<string, unknown>;
+  inputLimits?: ModelInputLimits;
 }
 
 export interface ProviderConfig {

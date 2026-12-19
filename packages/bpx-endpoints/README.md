@@ -340,6 +340,36 @@ Discovery runs in two modes: the endpoint's own model list (`discovery.mode: "en
 - **Parameter sources** come from pi's built-in metadata plus a [models.dev](https://models.dev) sync cached locally (24h TTL, offline fallback), so refresh works when you're offline. Fuzzy matches surface as warnings; you can pick a different source per model from the manager.
 - **Inclusion policy** is include-all with exclusions by default, or `includeOnly` with an explicit list.
 
+## Model overrides
+
+Two override layers survive into the generated pi model cards:
+
+- `modelOverrides` in `bpx-endpoints.json` — top-level applies to every profile; `profiles.<id>.modelOverrides` applies to that profile only.
+- `providers.<id>.modelOverrides` in `models.custom.json` — merged after the generated config as the final layer.
+
+Keys are model IDs. The reserved key `"*"` is a wildcard default for every included model in that scope; exact model ID keys always win. Managed precedence, broad to exact: top-level `"*"` → profile `"*"` → top-level `model-id` → profile `model-id`. Custom overrides apply last in the same `"*"` → exact order.
+
+Wildcard entries apply model metadata only (`input`, `inputLimits`, `contextWindow`, `maxTokens`, `cost`, `reasoning`, `thinkingLevelMap`, `compat`, sampling params). Identity and routing fields (`id`, `api`, `baseUrl`, `headers`, `apiKey`, `authHeader`) are ignored on `"*"`; use an exact model ID override for per-model API routing.
+
+Example: give every model on a profile the same request-body budget and image resize cap, including models discovered later:
+
+```json
+"baudwll-1": {
+  "modelOverrides": {
+    "*": {
+      "inputLimits": {
+        "maxRequestBytes": 8388608,
+        "images": {
+          "resize": { "maxWidth": 1280, "maxHeight": 1280, "maxBytes": 350000, "jpegQuality": 70 }
+        }
+      }
+    }
+  }
+}
+```
+
+Pi applies `inputLimits.images.resize` when encoding new images. Pi does not enforce `maxRequestBytes` itself; a Pi `before_provider_request` extension can read the generated card and trim oldest inline images when the serialized payload exceeds it. Pin capabilities such as `input: ["text"]` or `["text", "image"]` with an exact model ID override when the catalog guess needs correcting.
+
 ## Reasoning efforts
 
 OpenAI-compatible endpoints reject unknown `reasoning_effort` values, and pi's thinking levels (`low` through `xhigh`) don't map onto every server's schema. So bpx-endpoints never copies a metadata source's `thinkingLevelMap` verbatim; it always emits a complete map:

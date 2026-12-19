@@ -53,6 +53,18 @@ describe("queue doctor diagnostics", () => {
 		expect(lease.issues.some((issue) => issue.code === "queue_unsupported_transport")).toBe(false);
 	});
 
+	it("ignores wildcard routing fields and flags exact model api overrides", () => {
+		const report = doctorFor([
+			profile("queued", {
+				queue: normalizeQueueConfig({ enabled: true }, "queued"),
+				modelOverrides: { "*": { api: "pi-messages" }, exact: { api: "pi-messages" } },
+			}),
+		]);
+		const unsupported = report.issues.filter((issue) => issue.code === "queue_unsupported_transport" && issue.level === "error");
+		expect(unsupported).toHaveLength(1);
+		expect(unsupported[0]?.message).toContain("model exact");
+	});
+
 	it("reports conflicting concurrency groups with conservative capacity", () => {
 		const report = doctorFor([
 			profile("baudwell", { queue: normalizeQueueConfig({ enabled: true, maxConcurrent: 1, concurrencyGroup: "main" }, "baudwell") }),

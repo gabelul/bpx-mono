@@ -1,3 +1,4 @@
+import { customModelOverrideLayers } from "./overrides.js";
 import type { ModelsConfig, ProviderConfig } from "./types.js";
 
 export function mergeModelsConfig(generated: ModelsConfig, custom: ModelsConfig | undefined): ModelsConfig {
@@ -16,8 +17,11 @@ function applyModelOverrides(provider: ProviderConfig): ProviderConfig {
   return {
     ...provider,
     models: provider.models.map((model) => {
-      const override = provider.modelOverrides?.[model.id];
-      return override ? deepMerge(model, override) as typeof model : model;
+      let merged = model;
+      for (const override of customModelOverrideLayers(provider.modelOverrides, model.id)) {
+        merged = deepMerge(merged, override) as typeof model;
+      }
+      return merged;
     }),
   };
 }

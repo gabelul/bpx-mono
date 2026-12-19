@@ -1,4 +1,5 @@
 import type { DiscoveryCache, DoctorReport, FileLoadResult, ManagedConfig, ModelsConfig } from "./types.js";
+import { MODEL_OVERRIDE_WILDCARD } from "./overrides.js";
 import { migrateLegacyReasoningCache, supportedEffortsFromResult } from "./reasoning.js";
 import { detectQueueGroupConflicts, queueTransportDiagnostic, resolveEndpointQueueConfig } from "./queue-config.js";
 import type { ReasoningProbeResult } from "./types.js";
@@ -64,6 +65,8 @@ export function buildDoctorReport(input: {
           });
         }
         for (const [modelId, override] of Object.entries(profile.modelOverrides ?? {})) {
+          // Wildcard routing fields are ignored by design; exact ids own api routing.
+          if (modelId === MODEL_OVERRIDE_WILDCARD) continue;
           if (typeof override.api !== "string") continue;
           const modelIssue = queueTransportDiagnostic(override.api);
           if (modelIssue) {

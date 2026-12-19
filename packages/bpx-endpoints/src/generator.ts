@@ -1,4 +1,5 @@
 import { generatedDefaultModel } from "./candidates.js";
+import { managedModelOverrideLayers } from "./overrides.js";
 import { detectQueueGroupConflicts, queueTransportDiagnostic, resolveEndpointQueueConfig } from "./queue-config.js";
 import { buildReasoningModel, CANONICAL_THINKING_LEVEL_MAP, isCompleteThinkingLevelMap, migrateLegacyReasoningCache, nearestEffortMap, REASONING_EVIDENCE_TTL_MS, supportedEffortsFromResult, PI_THINKING_LEVELS } from "./reasoning.js";
 import type { CachedModel, DoctorIssue, ManagedConfig, ModelConfig, ModelsConfig, EndpointProfile, ReasoningProbeResult, RuntimeCapabilities } from "./types.js";
@@ -98,11 +99,13 @@ function buildModelsForProfile(
     if (!candidate || candidate.sourceType === "generated-default") unsourcedCount += 1;
     if (candidate?.match === "fuzzy") fuzzyCount += 1;
     const base = candidate?.model ?? generatedDefaultModel(cachedModel.id, cachedModel.name);
-    const overrides = [globalOverrides[cachedModel.id], profile.modelOverrides?.[cachedModel.id]];
+    // Wildcard "*" defaults apply to every included model, then exact model-id
+    // overrides. Wildcards never alter id/api/routing fields.
+    const overrides = managedModelOverrideLayers(globalOverrides, profile, cachedModel.id);
     // An override that carries thinkingLevelMap is user-authored intent — its
     // entries (including nulls, which pi renders as unsupported levels) must
     // survive every policy below.
-    const overrideAuthoredMap = overrides.some((override) => override && typeof override === "object" && "thinkingLevelMap" in override);
+    const overrideAuthoredMap = overrides.some((override) => "thinkingLevelMap" in override);
     let model = applyModelOverride({ ...base, id: cachedModel.id, api }, ...overrides);
     const reasoning = applyReasoningPolicy(model, profile, overrideAuthoredMap, profileReasoning?.[cachedModel.id]);
     model = reasoning.model;
