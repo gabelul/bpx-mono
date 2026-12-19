@@ -1555,17 +1555,24 @@ async function handleProxyRequest(req, res, requestUrl) {
         const upstreamRes = ctx.upstreamRes;
         if (upstreamReq || upstreamRes) {
           let released = false;
+          let graceTimer;
           const release = () => {
             if (released) return;
             released = true;
             if (fallbackTimer) clearTimeout(fallbackTimer);
+            if (graceTimer) clearTimeout(graceTimer);
             cleanupProxyContext(entry.id, ctx);
             engine.complete(entry.id, "canceled");
           };
+          const scheduleRelease = () => {
+            if (graceTimer) return;
+            graceTimer = setTimeout(release, 50);
+            graceTimer.unref?.();
+          };
           const fallbackTimer = setTimeout(release, 1500);
           fallbackTimer.unref?.();
-          upstreamReq?.once("close", release);
-          upstreamRes?.once("close", release);
+          upstreamReq?.once("close", scheduleRelease);
+          upstreamRes?.once("close", scheduleRelease);
           upstreamReq?.destroy();
           upstreamRes?.destroy();
         } else {

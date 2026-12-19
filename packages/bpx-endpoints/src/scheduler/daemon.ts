@@ -832,17 +832,28 @@ async function handleProxyRequest(req: IncomingMessage, res: ServerResponse, req
 				const upstreamRes = ctx.upstreamRes;
 				if (upstreamReq || upstreamRes) {
 					let released = false;
+					let graceTimer: ReturnType<typeof setTimeout> | undefined;
 					const release = () => {
 						if (released) return;
 						released = true;
 						if (fallbackTimer) clearTimeout(fallbackTimer);
+						if (graceTimer) clearTimeout(graceTimer);
 						cleanupProxyContext(entry.id, ctx);
 						engine.complete(entry.id, "canceled");
 					};
+					// The daemon's client socket can emit close before the upstream
+					// server observes the disconnect (notably on Windows). A short
+					// grace keeps the next queued request from overlapping a stream the
+					// provider still counts as active.
+					const scheduleRelease = () => {
+						if (graceTimer) return;
+						graceTimer = setTimeout(release, 50);
+						graceTimer.unref?.();
+					};
 					const fallbackTimer = setTimeout(release, 1500);
 					fallbackTimer.unref?.();
-					upstreamReq?.once("close", release);
-					upstreamRes?.once("close", release);
+					upstreamReq?.once("close", scheduleRelease);
+					upstreamRes?.once("close", scheduleRelease);
 					upstreamReq?.destroy();
 					upstreamRes?.destroy();
 				} else {
