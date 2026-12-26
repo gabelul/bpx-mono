@@ -2,15 +2,26 @@
 
 ## [0.9.0](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.8.0...bpx-endpoints-v0.9.0) (2026-12-26)
 
+Fallback targets and queued retries both had a gap that only shows up when you need them. The fallback editor made you type provider and model names from memory. A provider reset a socket before sending headers and the queue turned it into a 502 on the first try. Both are fixed here.
 
-### Features
+### Pick fallback targets from what's actually registered
 
-* **endpoints:** pick fallback targets from registered providers ([27400b5](https://github.com/gabelul/bpx-mono/commit/27400b525faf5d335a8d05de66fca1d45f81685c))
+**Provider Fallback** add and edit now open a provider picker built from the live Pi registry snapshot intersected with enabled managed candidates, then a filterable model picker. Type to filter either list. Queued mixed-API profiles appear once under their logical endpoint, while the saved target uses the physical provider alias the resolver expects.
 
+Disabled endpoints, the endpoint you're editing, excluded models and stale registry leftovers stay out of the lists. Enter on an existing target reopens the pickers with its provider and model selected. Adding a target still leaves fallback off until you toggle Enabled. The 16-target cap applies in the picker too. Manual `provider/model` entry is still available through the **Manual provider/model entry** row, or `m` in the fallback list. Duplicate checks canonicalize logical and physical references, so `queued/m2` and `queued--openai-responses/m2` can't coexist as two targets. Editing an endpoint keeps its enabled/disabled model policy, parameter sources and overrides.
 
-### Bug Fixes
+### Queued connection failures retry instead of returning 502
 
-* **endpoints:** retry queued upstream connection failures ([9fc95f3](https://github.com/gabelul/bpx-mono/commit/9fc95f361866c334b956cdff2c34dc5d454ef7dd))
+The scheduler daemon, coordinator proxy and lease-mode wrapper now retry pre-header connection failures (`ECONNRESET`, `ECONNREFUSED`, `ETIMEDOUT`, `EPIPE`, `EAI_AGAIN`, `ENOTFOUND`, socket hangups and connection-reset wording) instead of immediately returning `502 ... upstream connection failed`.
+
+- They reuse the existing queue budget: `retryOnBusy`, `maxRetries` and `retryDelayMs`, shared with 429 retries, with the same exponential backoff, group cooldown and per-request retry counter. Connection failures count in `retried`, not `upstream429`. Setting `retryOnBusy: false` or `maxRetries: 0` disables both.
+- The buffered POST body is replayed unchanged, and only when no upstream response or client headers have started. Anything already streaming is never replayed, and client cancellation during backoff drops the retry. Exhausted retries still return the sanitized 502. Aborts, certificate failures, malformed URLs and permanent quota, billing or auth errors are not retried.
+- The zero-delay requeue race in the existing 429 path is fixed as well. A retry can dispatch synchronously, and the old response handler was clearing the fresh attempt's state after it started.
+- The queue form row is now **Retry on busy/error**, and the queue, lease and coordinator docs explain the shared budget.
+
+Retrying before headers doesn't resume a half-streamed answer, and it doesn't promise exactly-once billing if the provider ran the POST before dropping the socket.
+
+Verified before publish: typecheck clean, 82 test files / 829 tests passed (3 skipped for optional e2e/plugin environments), daemon and coordinator bundles rebuilt.
 
 ## [0.8.0](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.7.0...bpx-endpoints-v0.8.0) (2026-12-26)
 
