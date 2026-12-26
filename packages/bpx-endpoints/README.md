@@ -35,7 +35,7 @@ pi install npm:@booplex/bpx-endpoints
 
 1. Run `/endpoints` and press `a` to add an endpoint.
 2. Fill in the form: an id, the base URL (`http://localhost:11434/v1` for a local Ollama, say), the API protocol, and the key — or Authentication None for open local endpoints.
-3. Choose how models are discovered: the endpoint's own `/models` list (default) or manual ids. Open **Queue & Concurrency** if the provider limits concurrent requests, or **Request Limits** to set a request-body byte cap and auto-compaction policy. Press `ctrl+t` to test the connection, `ctrl+s` to save.
+3. Choose how models are discovered: the endpoint's own `/models` list (default) or manual ids. Open **Queue & Concurrency** if the provider limits concurrent requests, **Request Limits** to set a request-body byte cap and auto-compaction policy, or **Automatic Retry** to tune same-provider retries. Press `ctrl+t` to test the connection, `ctrl+s` to save.
 
 That's it. The models register into your running pi session immediately — no restart, no hand-written JSON. From the manager you can refresh (`r`), edit, clone (`y`), delete (`x`), toggle on/off (`o`, or `/endpoints on|off <id>`), and drill into per-model settings.
 
@@ -176,7 +176,7 @@ Per-model `baseUrl` overrides are stripped from generated config as before; prov
 
 ### Automatic retry for transient provider failures
 
-Unqueued managed endpoints retry pre-output transport failures on the same provider. This is on by default with **2 retries** and a **1000 ms** base delay that doubles each attempt (with slight jitter). Override per profile in `bpx-endpoints.json`:
+Unqueued managed endpoints retry pre-output transport failures on the same provider. This is on by default with **2 retries** and a **1000 ms** base delay that doubles each attempt (with slight jitter). Edit it per endpoint from `/endpoints` → edit → **Automatic Retry**, or override per profile in `bpx-endpoints.json`:
 
 ```json
 "retry": {
@@ -283,7 +283,7 @@ Known bypasses, documented rather than hidden:
 
 In `/endpoints`, edit an endpoint and open **Queue & Concurrency**. It holds the same nine settings as the JSON block. While an endpoint is enabled, the list shows compact live state after the usual metadata — e.g. `1/1 active · 4 queued`, with `paused` or `cooldown` when relevant. The endpoint list polls the daemon every couple of seconds and redraws only when counts change, so it doesn't flicker.
 
-The **Request Limits** section in the same edit form edits the profile's byte cap, warning/auto-compact/target percentages, max attempts, and notification toggle without touching JSON.
+The **Request Limits** section in the same edit form edits the profile's byte cap, warning/auto-compact/target percentages, max attempts, and notification toggle without touching JSON. The **Automatic Retry** section edits the profile's enable toggle, retry count, and base delay.
 
 `/endpoints queue` opens a detailed read-only view with per-group active/waiting counts, queue positions, model, request age and wait time, client PID, Pi session id where available, project basename where safely available, retry count, cooldown, completed/failed/canceled/timed-out counts, upstream 429 count, retry count, and average/p95 queue wait. It never shows prompts, completions, API keys or request headers.
 

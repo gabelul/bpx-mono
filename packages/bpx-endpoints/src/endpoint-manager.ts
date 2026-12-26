@@ -3,6 +3,7 @@ import { supportsEffortPolicy } from "./reasoning.js";
 import { normalizeProfile } from "./config.js";
 import { effectiveEndpointQueueConfig, queueTransportDiagnostic } from "./queue-config.js";
 import { REQUEST_LIMIT_DEFAULTS, normalizeRequestLimitsConfig } from "./request-limits.js";
+import { normalizeRetryConfig, resolveEndpointRetryConfig } from "./retry-config.js";
 import { ModelManagerOverlay, boxBottom, boxTop, frameLine, plainOverlayTheme, type ModelOverlayChanges, type ModelOverlayState, type OverlayTheme } from "./tui.js";
 import type { SchedulerStatus } from "./scheduler/protocol.js";
 import type {
@@ -17,14 +18,16 @@ import type {
 
 type SessionView = "list" | "form" | "models" | "completion";
 type FormMode = "add" | "edit";
-type FormSubView = "fields" | "protocol" | "auth" | "discovery" | "queue" | "queueStrategy" | "limits";
-type FormField = "name" | "id" | "api" | "baseUrl" | "auth" | "discovery" | "modelsPath" | "modelsUrl" | "probe" | "reasoningProbe" | "reasoningEfforts" | "modelIds" | "headers" | "queue" | "limits" | "enabled";
+type FormSubView = "fields" | "protocol" | "auth" | "discovery" | "queue" | "queueStrategy" | "limits" | "retry";
+type FormField = "name" | "id" | "api" | "baseUrl" | "auth" | "discovery" | "modelsPath" | "modelsUrl" | "probe" | "reasoningProbe" | "reasoningEfforts" | "modelIds" | "headers" | "queue" | "limits" | "retry" | "enabled";
 type QueueField = "enabled" | "maxConcurrent" | "maxQueueSize" | "queueTimeoutMs" | "strategy" | "concurrencyGroup" | "retryOnBusy" | "maxRetries" | "retryDelayMs";
 type RequestLimitsField = "enabled" | "maxBodyMiB" | "warningPercent" | "autoCompactPercent" | "targetPercent" | "autoCompact" | "maxCompactionAttempts" | "showNotifications";
+type RetryField = "enabled" | "maxRetries" | "baseDelayMs";
 
-const FORM_FIELDS: FormField[] = ["name", "id", "api", "baseUrl", "auth", "discovery", "modelsPath", "modelsUrl", "probe", "reasoningProbe", "reasoningEfforts", "modelIds", "headers", "queue", "limits", "enabled"];
+const FORM_FIELDS: FormField[] = ["name", "id", "api", "baseUrl", "auth", "discovery", "modelsPath", "modelsUrl", "probe", "reasoningProbe", "reasoningEfforts", "modelIds", "headers", "queue", "limits", "retry", "enabled"];
 const QUEUE_FIELDS: QueueField[] = ["enabled", "maxConcurrent", "maxQueueSize", "queueTimeoutMs", "strategy", "concurrencyGroup", "retryOnBusy", "maxRetries", "retryDelayMs"];
 const REQUEST_LIMIT_FIELDS: RequestLimitsField[] = ["enabled", "maxBodyMiB", "warningPercent", "autoCompactPercent", "targetPercent", "autoCompact", "maxCompactionAttempts", "showNotifications"];
+const RETRY_FIELDS: RetryField[] = ["enabled", "maxRetries", "baseDelayMs"];
 const QUEUE_STRATEGIES = ["fifo", "round-robin"] as const;
 const AUTH_MODES: EndpointAuthMode[] = ["none", "environment", "literal", "command"];
 
@@ -166,6 +169,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   private queueEditingField: QueueField | undefined;
   private limitsSelected = 0;
   private limitsEditingField: RequestLimitsField | undefined;
+  private retrySelected = 0;
+  private retryEditingField: RetryField | undefined;
   private queueSnapshot: SchedulerStatus | undefined;
   private queuePollTimer: ReturnType<typeof setInterval> | undefined;
   private queuePollBusy = false;
@@ -196,12 +201,13 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
 
   set focused(value: boolean) {
     this._focused = value;
-    this.input.focused = value && (this.editingField !== undefined || this.queueEditingField !== undefined || this.limitsEditingField !== undefined);
+    this.input.focused = value && (this.editingField !== undefined || this.queueEditingField !== undefined || this.limitsEditingField !== undefined || this.retryEditingField !== undefined);
   }
 
   render(width: number): string[] {
     if (this.view === "form" && this.formSubView === "queue") return this.renderQueueForm(width);
     if (this.view === "form" && this.formSubView === "limits") return this.renderLimitsForm(width);
+    if (this.view === "form" && this.formSubView === "retry") return this.renderRetryForm(width);
     if (this.view === "form") return this.renderForm(width);
     if (this.view === "models") return this.requireModelOverlay().render(width);
     if (this.view === "completion") return this.renderCompletion(width);
@@ -406,6 +412,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   private handleFormInput(data: string): void {
     if (this.formSubView === "queue") return this.handleQueueInput(data);
     if (this.formSubView === "limits") return this.handleLimitsInput(data);
+    if (this.formSubView === "retry") return this.handleRetryInput(data);
     if (this.editingField) return this.handleFieldEditInput(data);
     if (this.formSubView !== "fields") return this.handleFormOptionInput(data);
     if (matchesKey(data, Key.escape)) return this.returnToList();
@@ -466,6 +473,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.queueSelected = 0;
     this.limitsEditingField = undefined;
     this.limitsSelected = 0;
+    this.retryEditingField = undefined;
+    this.retrySelected = 0;
     this.draft = newEndpointDraft(this.data.config);
     this.connectionResult = undefined;
     this.connectionFingerprint = undefined;
@@ -481,6 +490,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.queueSelected = 0;
     this.limitsEditingField = undefined;
     this.limitsSelected = 0;
+    this.retryEditingField = undefined;
+    this.retrySelected = 0;
     this.draft = endpointDraftFromProfile(profile);
     this.connectionResult = undefined;
     this.connectionFingerprint = undefined;
@@ -493,6 +504,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.editingField = undefined;
     this.queueEditingField = undefined;
     this.limitsEditingField = undefined;
+    this.retryEditingField = undefined;
     this.modelOverlay = undefined;
     this.completion = undefined;
     this.notice = undefined;
@@ -523,6 +535,12 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
       this.formSubView = "limits";
       this.limitsSelected = 0;
       this.limitsEditingField = undefined;
+      return;
+    }
+    if (field === "retry") {
+      this.formSubView = "retry";
+      this.retrySelected = 0;
+      this.retryEditingField = undefined;
       return;
     }
     if (field === "enabled") {
@@ -881,6 +899,114 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     ];
   }
 
+  private renderRetryForm(width: number): string[] {
+    const t = this.theme();
+    const inner = Math.max(20, width - 4);
+    const title = `Automatic Retry · ${this.draft.originalId ?? this.draft.id}`;
+    const lines = [
+      padLine(t.accent(t.bold(title)), width),
+      padLine(t.muted("Same-provider retries for connection resets, timeouts and 5xx before output."), width),
+      padLine("", width),
+    ];
+    this.retrySelected = clampIndex(this.retrySelected, RETRY_FIELDS.length);
+    let selectedFieldLine = -1;
+    let selectedDescLine = -1;
+    for (let index = 0; index < RETRY_FIELDS.length; index += 1) {
+      const field = RETRY_FIELDS[index]!;
+      const selected = index === this.retrySelected;
+      const marker = selected ? t.accent("→ ") : "  ";
+      const label = fitCell(retryFieldLabel(field), 20);
+      let value: string;
+      if (selected && this.retryEditingField === field) {
+        this.input.focused = this.focused;
+        value = this.input.render(Math.max(10, inner - 24))[0] ?? "";
+      } else {
+        value = displayRetryValue(this.draft, field);
+      }
+      lines.push(padLine(`${marker}${selected ? t.accent(label) : label}${value}`, width));
+      if (selected) {
+        selectedFieldLine = lines.length - 1;
+        lines.push(padLine(`    ${t.dim(retryFieldDescription(field))}`, width));
+        selectedDescLine = lines.length - 1;
+      }
+    }
+    lines.push(padLine("", width));
+    if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
+    else if (!this.draft.retry) lines.push(padLine(t.muted("Default: on · 2 retries · 1000 ms base delay."), width));
+    else if (this.draft.retry.enabled === false) lines.push(padLine(t.warning("Automatic retry disabled for this endpoint."), width));
+    else lines.push(padLine(t.muted(`On · ${this.retrySummary()}`), width));
+    lines.push(padLine(t.dim(this.retryEditingField ? "enter apply · esc cancel edit" : "enter edit/toggle · ctrl+s save · esc back"), width));
+    return [
+      boxTop(width, t),
+      ...lines.map((line, lineIndex) => frameLine(line, width, t, lineIndex === selectedFieldLine || lineIndex === selectedDescLine ? t.selectionBg : t.panelBg)),
+      boxBottom(width, t),
+    ];
+  }
+
+  private handleRetryInput(data: string): void {
+    this.notice = undefined;
+    if (this.retryEditingField) {
+      if (matchesKey(data, Key.escape)) {
+        this.retryEditingField = undefined;
+        this.input.setValue("");
+        return;
+      }
+      if (isConfirm(data)) {
+        const field = this.retryEditingField;
+        this.applyRetryEdit(field, this.input.getValue());
+        this.retryEditingField = undefined;
+        this.input.setValue("");
+        return;
+      }
+      this.input.handleInput(data);
+      return;
+    }
+    if (matchesKey(data, Key.escape)) {
+      this.formSubView = "fields";
+      return;
+    }
+    if (matchesKey(data, Key.ctrl("s"))) return this.saveDraft();
+    this.retrySelected = clampIndex(this.retrySelected, RETRY_FIELDS.length);
+    if (isUp(data)) this.retrySelected = Math.max(0, this.retrySelected - 1);
+    else if (isDown(data)) this.retrySelected = Math.min(RETRY_FIELDS.length - 1, this.retrySelected + 1);
+    else if (isConfirm(data)) this.activateRetryField(RETRY_FIELDS[this.retrySelected]!);
+  }
+
+  private activateRetryField(field: RetryField): void {
+    if (field === "enabled") {
+      if (!this.draft.retry) {
+        this.draft.retry = normalizeRetryConfig({ enabled: false }, this.draft.id || "endpoint");
+      } else {
+        this.draft.retry.enabled = !(this.draft.retry.enabled !== false);
+      }
+      return;
+    }
+    this.retryEditingField = field;
+    this.input.setValue(editableRetryValue(this.draft, field));
+    this.input.handleInput("\x1b[F");
+    this.input.focused = this.focused;
+  }
+
+  private applyRetryEdit(field: RetryField, value: string): void {
+    const trimmed = value.trim();
+    try {
+      const next: Record<string, unknown> = { ...(this.draft.retry ?? { enabled: true }) };
+      if (field === "maxRetries" || field === "baseDelayMs") {
+        if (trimmed === "") delete next[field];
+        else next[field] = Number(trimmed);
+      }
+      this.draft.retry = normalizeRetryConfig(next, this.draft.id || "endpoint");
+    } catch (error) {
+      this.notice = { type: "error", message: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  private retrySummary(): string {
+    const retry = resolveEndpointRetryConfig({ retry: this.draft.retry });
+    if (!retry.enabled) return "Off (configured)";
+    return `${retry.maxRetries} retries · ${retry.baseDelayMs} ms base delay`;
+  }
+
   private handleLimitsInput(data: string): void {
     this.notice = undefined;
     if (this.limitsEditingField) {
@@ -1106,6 +1232,11 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     if (field === "headers") return `${Object.keys(safeParseHeaders(this.draft.headersJson)).length} configured`;
     if (field === "queue") return this.queueSummary();
     if (field === "limits") return this.limitsSummary();
+    if (field === "retry") {
+      if (!this.draft.retry) return "On (default) · 2 retries · 1000 ms";
+      if (this.draft.retry.enabled === false) return "Off (configured)";
+      return `On · ${this.retrySummary()}`;
+    }
     return this.draft.enabled ? "Yes" : "No";
   }
 
@@ -1299,6 +1430,48 @@ function editableQueueValue(draft: EndpointDraft, field: QueueField): string {
   }
 }
 
+function retryFieldLabel(field: RetryField): string {
+  const labels: Record<RetryField, string> = {
+    enabled: "Enable retry",
+    maxRetries: "Max retries",
+    baseDelayMs: "Base delay ms",
+  };
+  return labels[field];
+}
+
+function retryFieldDescription(field: RetryField): string {
+  const descriptions: Record<RetryField, string> = {
+    enabled: "Retry transient pre-output provider failures on the same endpoint. Queue-enabled profiles keep the scheduler's 429 retry budget.",
+    maxRetries: "Same-provider retries after the first failed attempt. 0 disables retrying; maximum 10.",
+    baseDelayMs: "First backoff delay in milliseconds, doubled per retry with slight jitter. 0-60000.",
+  };
+  return descriptions[field];
+}
+
+function displayRetryValue(draft: EndpointDraft, field: RetryField): string {
+  const retry = resolveEndpointRetryConfig({ retry: draft.retry });
+  switch (field) {
+    case "enabled":
+      return draft.retry ? (retry.enabled ? "Yes" : "No") : "Yes (default)";
+    case "maxRetries":
+      return String(retry.maxRetries);
+    case "baseDelayMs":
+      return `${retry.baseDelayMs} ms`;
+  }
+}
+
+function editableRetryValue(draft: EndpointDraft, field: RetryField): string {
+  const retry = resolveEndpointRetryConfig({ retry: draft.retry });
+  switch (field) {
+    case "maxRetries":
+      return String(retry.maxRetries);
+    case "baseDelayMs":
+      return String(retry.baseDelayMs);
+    default:
+      return "";
+  }
+}
+
 function limitsFieldLabel(field: RequestLimitsField): string {
   const labels: Record<RequestLimitsField, string> = {
     enabled: "Enable limits",
@@ -1389,6 +1562,7 @@ function fieldLabel(field: FormField): string {
     headers: "Custom headers",
     queue: "Queue & Concurrency",
     limits: "Request Limits",
+    retry: "Automatic Retry",
     enabled: "Enabled",
   };
   return labels[field];
@@ -1411,6 +1585,7 @@ function fieldDescription(field: FormField): string {
     headers: "JSON object. Values may use literal, $ENV, or !command syntax.",
     queue: "Optional cross-process concurrency limit and request queue. Enter to edit.",
     limits: "Request-body byte cap, warning thresholds and byte-aware auto-compaction. Enter to edit.",
+    retry: "Same-provider retries for connection resets, timeouts and 5xx before output. Queue-enabled endpoints use the scheduler's 429 retry policy instead.",
     enabled: "Disabled profiles remain configured but are not registered.",
   };
   return descriptions[field];
