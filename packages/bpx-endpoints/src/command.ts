@@ -490,10 +490,21 @@ async function loadEndpointManagerData(ctx: ExtensionCommandContext): Promise<En
     return undefined;
   }
   let knownProviderIds: string[] = [];
+  let registeredProviderModels: Record<string, string[]> | undefined;
   try {
-    knownProviderIds = [...new Set(ctx.modelRegistry.getAll().map((model) => model.provider))].sort();
+    const registered = ctx.modelRegistry.getAll();
+    knownProviderIds = [...new Set(registered.map((model) => model.provider))].sort();
+    const byProvider = new Map<string, Set<string>>();
+    for (const model of registered) {
+      if (typeof model.provider !== "string" || typeof model.id !== "string") continue;
+      const ids = byProvider.get(model.provider) ?? new Set<string>();
+      ids.add(model.id);
+      byProvider.set(model.provider, ids);
+    }
+    registeredProviderModels = Object.fromEntries([...byProvider.entries()].map(([provider, ids]) => [provider, [...ids].sort()]));
   } catch {
     knownProviderIds = [];
+    registeredProviderModels = undefined;
   }
   return {
     config,
@@ -501,6 +512,7 @@ async function loadEndpointManagerData(ctx: ExtensionCommandContext): Promise<En
     custom: state.custom.value,
     runtimeApis: getRuntimeCapabilities(ctx).adapters,
     knownProviderIds,
+    ...(registeredProviderModels !== undefined ? { registeredProviderModels } : {}),
     doctor: buildDoctorReport({
       configDir: paths.dir,
       managed: state.managed.value ? state.managed : { missing: false, error: state.managed.error },
@@ -1087,7 +1099,7 @@ async function refreshCommand(pi: ExtensionAPI, ctx: ExtensionCommandContext, pr
   }
 }
 
-async function saveEndpointProfile(
+export async function saveEndpointProfile(
   pi: ExtensionAPI,
   ctx: ExtensionCommandContext,
   profile: EndpointProfile,

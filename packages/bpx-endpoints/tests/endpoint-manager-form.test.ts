@@ -73,6 +73,28 @@ describe("Endpoint Manager form preservation and navigation", () => {
     expect(savedProfile?.modelOverrides).toEqual(original.modelOverrides);
   });
 
+  it("keeps excluded models disabled when editing the provider form", async () => {
+    const original = editableProfile({
+      modelPolicy: { mode: "includeAll", exclude: ["m2", "m3"] },
+    });
+    const draft = endpointDraftFromProfile(original);
+    draft.name = "Edited provider";
+    const roundTripped = profileFromEndpointDraft(draft);
+    expect(roundTripped.modelPolicy).toEqual({ mode: "includeAll", exclude: ["m2", "m3"] });
+
+    let savedProfile: EndpointProfile | undefined;
+    const overlay = makeOverlay(original, (profile) => { savedProfile = profile; });
+    overlay.handleInput("e");
+    overlay.handleInput("\r");
+    for (let i = 0; i < 30; i++) overlay.handleInput("\x7f");
+    overlay.handleInput("Edited UI Provider");
+    overlay.handleInput("\r");
+    overlay.handleInput("\x13");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(savedProfile?.name).toBe("Edited UI Provider");
+    expect(savedProfile?.modelPolicy).toEqual({ mode: "includeAll", exclude: ["m2", "m3"] });
+  });
+
   it("renders each section heading once on a tall terminal", () => {
     const descriptor = Object.getOwnPropertyDescriptor(process.stdout, "rows");
     Object.defineProperty(process.stdout, "rows", { value: 40, configurable: true });

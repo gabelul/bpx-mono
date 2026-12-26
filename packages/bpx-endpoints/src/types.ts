@@ -227,6 +227,8 @@ export interface EndpointManagerData {
   runtimeApis: string[];
   /** Provider ids already known to Pi (built-in + custom), used to avoid auto-suggested id collisions. */
   knownProviderIds?: string[];
+  /** Actual Pi registry snapshot (provider id -> registered model ids); undefined when the registry could not be read. */
+  registeredProviderModels?: Record<string, string[]>;
 }
 
 export interface EndpointSaveResult {

@@ -1,6 +1,9 @@
 import { Input, Key, matchesKey, truncateToWidth, visibleWidth, type Component, type Focusable, type TUI } from "@earendil-works/pi-tui";
 import { supportsEffortPolicy } from "./reasoning.js";
 import { normalizeFallbackConfig, normalizeProfile } from "./config.js";
+import { generateModelsConfig } from "./generator.js";
+import { mergeModelsConfig } from "./merge.js";
+import { expandQueuedProviderRegistrations } from "./provider-registrations.js";
 import { effectiveEndpointQueueConfig, queueTransportDiagnostic, queueTransportMode } from "./queue-config.js";
 import { REQUEST_LIMIT_DEFAULTS, normalizeRequestLimitsConfig } from "./request-limits.js";
 import { normalizeRetryConfig, resolveEndpointRetryConfig } from "./retry-config.js";
@@ -18,7 +21,7 @@ import type {
 
 type SessionView = "list" | "form" | "models" | "completion";
 type FormMode = "add" | "edit";
-type FormSubView = "fields" | "preset" | "protocol" | "auth" | "discovery" | "discovered" | "queue" | "queueStrategy" | "coordinator" | "limits" | "retry" | "fallback";
+type FormSubView = "fields" | "preset" | "protocol" | "auth" | "discovery" | "discovered" | "queue" | "queueStrategy" | "coordinator" | "limits" | "retry" | "fallback" | "fallbackProvider" | "fallbackModel";
 type FormField = "preset" | "name" | "id" | "api" | "baseUrl" | "auth" | "discovery" | "discovered" | "modelsPath" | "modelsUrl" | "probe" | "reasoningProbe" | "reasoningEfforts" | "modelIds" | "headers" | "queue" | "limits" | "retry" | "fallback" | "enabled";
 type QueueField = "enabled" | "maxConcurrent" | "maxQueueSize" | "queueTimeoutMs" | "strategy" | "concurrencyGroup" | "retryOnBusy" | "maxRetries" | "retryDelayMs" | "coordinator";
 type CoordinatorField = "mode" | "url" | "routeId" | "token" | "caFile";
@@ -81,6 +84,20 @@ const BUILTIN_PROVIDER_IDS = [
 interface CompletionState {
   profileId: string;
   modelCount: number;
+}
+
+interface FallbackModelChoice {
+  /** Physical provider id the fallback resolver registers for this model. */
+  provider: string;
+  model: string;
+  name?: string;
+}
+
+interface FallbackProviderChoice {
+  /** Logical managed profile id shown in the picker. */
+  logicalId: string;
+  name: string;
+  models: FallbackModelChoice[];
 }
 
 export function nextEndpointId(config: ManagedConfig): string {
@@ -243,6 +260,13 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   private retryEditingField: RetryField | undefined;
   private fallbackSelected = 0;
   private fallbackEditingIndex: number | undefined;
+  private fallbackProviders: FallbackProviderChoice[] = [];
+  private fallbackPickerIndex: number | undefined;
+  private fallbackPickerProviderId: string | undefined;
+  private fallbackProviderSelected = 0;
+  private fallbackModelSelected = 0;
+  private fallbackProviderQuery = "";
+  private fallbackModelQuery = "";
   private coordinatorSelected = 0;
   private coordinatorEditingField: CoordinatorField | undefined;
   private queueSnapshot: SchedulerStatus | undefined;
@@ -293,6 +317,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     if (this.view === "form" && this.formSubView === "limits") return this.renderLimitsForm(width);
     if (this.view === "form" && this.formSubView === "retry") return this.renderRetryForm(width);
     if (this.view === "form" && this.formSubView === "fallback") return this.renderFallbackForm(width);
+    if (this.view === "form" && this.formSubView === "fallbackProvider") return this.renderFallbackProviderForm(width);
+    if (this.view === "form" && this.formSubView === "fallbackModel") return this.renderFallbackModelForm(width);
     if (this.view === "form" && this.formSubView === "discovered") return this.renderDiscoveredForm(width);
     if (this.view === "form") return this.renderForm(width);
     if (this.view === "models") return this.requireModelOverlay().render(width);
@@ -526,7 +552,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     const sections: Array<[string, string[]]> = [
       ["List", ["enter models", "a add", "e edit", "r refresh", "R refresh all", "t test", "y clone", "x delete", "o on/off", "c custom overrides", "? help", "esc close"]],
       ["Form", ["↑↓ / j k move", "enter edit/select", "1 Connection", "2 Models & Discovery", "3 Request Handling", "4 Status", "ctrl+t test connection", "ctrl+s save", "esc back (esc twice discards unsaved)", "? help"]],
-      ["Subviews", ["queue / limits / retry / fallback / coordinator / discovered", "enter edit/toggle/select", "a add · x remove · K/J move (fallback)", "space toggle · i apply include-only (discovered)", "ctrl+s save", "esc back"]],
+      ["Subviews", ["queue / limits / retry / fallback / coordinator / discovered", "enter edit/toggle/select", "a pick provider/model · m manual · x remove · K/J move (fallback)", "space toggle · i apply include-only (discovered)", "ctrl+s save", "esc back", "fallback picker: type to filter · manual entry row · esc back"]],
       ["Model Manager", ["type search", "ctrl+f filter presets", "ctrl+g mark", "ctrl+b batch", "ctrl+e fields", "tab source", "ctrl+s save", "? help"]],
     ];
     const lines: string[] = [
@@ -752,6 +778,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     if (this.formSubView === "limits") return this.handleLimitsInput(data);
     if (this.formSubView === "retry") return this.handleRetryInput(data);
     if (this.formSubView === "fallback") return this.handleFallbackInput(data);
+    if (this.formSubView === "fallbackProvider") return this.handleFallbackProviderInput(data);
+    if (this.formSubView === "fallbackModel") return this.handleFallbackModelInput(data);
     if (this.formSubView === "discovered") return this.handleDiscoveredInput(data);
     if (this.editingField) return this.handleFieldEditInput(data);
     if (this.formSubView !== "fields") return this.handleFormOptionInput(data);
@@ -861,6 +889,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.retrySelected = 0;
     this.fallbackEditingIndex = undefined;
     this.fallbackSelected = 0;
+    this.resetFallbackPicker();
     this.coordinatorEditingField = undefined;
     this.coordinatorSelected = 0;
     this.secretInput = new Input();
@@ -894,6 +923,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.retrySelected = 0;
     this.fallbackEditingIndex = undefined;
     this.fallbackSelected = 0;
+    this.resetFallbackPicker();
     this.coordinatorEditingField = undefined;
     this.coordinatorSelected = 0;
     this.secretInput = new Input();
@@ -921,6 +951,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.limitsEditingField = undefined;
     this.retryEditingField = undefined;
     this.fallbackEditingIndex = undefined;
+    this.resetFallbackPicker();
     this.coordinatorEditingField = undefined;
     this.secretInput = new Input();
     this.modelOverlay = undefined;
@@ -975,6 +1006,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
       this.formSubView = "fallback";
       this.fallbackSelected = 0;
       this.fallbackEditingIndex = undefined;
+      this.resetFallbackPicker();
       return;
     }
     if (field === "enabled") {
@@ -1630,7 +1662,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
         } else {
           value = `${target.provider}/${target.model}`;
         }
-        description = "Ordered provider/model target. Split at the first slash so model IDs may contain more slashes.";
+        description = "Ordered provider/model target. Enter picks from registered endpoints; press m for manual entry.";
       } else {
         label = fitCell("+ Add target", 20);
         if (selected && this.fallbackEditingIndex === targets.length) {
@@ -1639,7 +1671,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
         } else {
           value = targets.length === 0 ? "(no targets yet)" : "";
         }
-        description = `Add a provider/model target. Maximum ${MAX_FALLBACK_TARGETS} targets.`;
+        description = `Pick a registered provider and model, or press m for manual provider/model entry. Maximum ${MAX_FALLBACK_TARGETS} targets.`;
       }
       lines.push(padLine(`${marker}${selected ? t.accent(label) : label}${value}`, width));
       if (selected) {
@@ -1652,7 +1684,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     lines.push(padLine("", width));
     if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
     else lines.push(padLine(t.muted(this.fallbackSummary()), width));
-    lines.push(padLine(t.dim(this.fallbackEditingIndex !== undefined ? "enter apply · esc cancel edit" : "esc back · enter edit/toggle · a add · x remove · K/J move · ctrl+s save"), width));
+    lines.push(padLine(t.dim(this.fallbackEditingIndex !== undefined ? "enter apply · esc cancel edit" : "esc back · enter edit/toggle · a pick · m manual · x remove · K/J move · ctrl+s save"), width));
     return [
       boxTop(width, t),
       ...lines.map((line, lineIndex) => frameLine(line, width, t, lineIndex === selectedFieldLine || lineIndex === selectedDescLine ? t.selectionBg : t.panelBg)),
@@ -1687,6 +1719,11 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     if (matchesKey(data, Key.ctrl("s"))) return this.saveDraft();
     this.fallbackSelected = clampIndex(this.fallbackSelected, rowCount);
     if (data === "a") return this.beginFallbackAdd();
+    if (data === "m") {
+      const index = this.fallbackSelected >= 1 && this.fallbackSelected <= targets.length ? this.fallbackSelected - 1 : targets.length;
+      if (index >= targets.length) return this.beginManualFallbackAdd();
+      return this.beginManualFallbackTargetEdit(index);
+    }
     if (data === "x") return this.removeSelectedFallbackTarget();
     if (data === "K") return this.moveSelectedFallbackTarget(-1);
     if (data === "J") return this.moveSelectedFallbackTarget(1);
@@ -1705,6 +1742,16 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   }
 
   private beginFallbackAdd(): void {
+    this.openFallbackProviderPicker(this.fallbackTargets().length);
+  }
+
+  private beginFallbackTargetEdit(index: number): void {
+    const target = this.fallbackTargets()[index];
+    if (!target) return;
+    this.openFallbackProviderPicker(index);
+  }
+
+  private beginManualFallbackAdd(): void {
     const targets = this.fallbackTargets();
     if (targets.length >= MAX_FALLBACK_TARGETS) {
       this.notice = { type: "error", message: `fallback.targets supports at most ${MAX_FALLBACK_TARGETS} targets` };
@@ -1716,7 +1763,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.input.focused = this.focused;
   }
 
-  private beginFallbackTargetEdit(index: number): void {
+  private beginManualFallbackTargetEdit(index: number): void {
     const target = this.fallbackTargets()[index];
     if (!target) return;
     this.fallbackSelected = index + 1;
@@ -1726,14 +1773,379 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.input.focused = this.focused;
   }
 
-  private applyFallbackTargetEdit(index: number, value: string): void {
-    const profileId = this.draft.id || "endpoint";
-    const targets = this.fallbackTargets().map((target) => ({ ...target }));
-    const trimmed = value.trim();
+  private resetFallbackPicker(): void {
+    this.fallbackProviders = [];
+    this.fallbackPickerIndex = undefined;
+    this.fallbackPickerProviderId = undefined;
+    this.fallbackProviderSelected = 0;
+    this.fallbackModelSelected = 0;
+    this.fallbackProviderQuery = "";
+    this.fallbackModelQuery = "";
+  }
+
+  private buildFallbackCatalog(): FallbackProviderChoice[] {
     try {
-      if (!trimmed) throw new Error(`Profile ${profileId}: fallback target must use provider/model format`);
-      const parsed = normalizeFallbackConfig({ enabled: false, targets: [trimmed] }, profileId).targets[0]!;
-      const duplicate = targets.findIndex((target, targetIndex) => targetIndex !== index && target.provider === parsed.provider && target.model === parsed.model);
+      const cache = this.data.cache ?? { version: 1 as const, profiles: {} };
+      const generated = generateModelsConfig(this.data.config, cache, { adapters: this.data.runtimeApis, builtInModels: [] }).config;
+      const effective = mergeModelsConfig(generated, this.data.custom);
+      const expanded = expandQueuedProviderRegistrations(effective, this.data.config);
+      const snapshot = this.data.registeredProviderModels;
+      const groups = new Map<string, FallbackProviderChoice>();
+      for (const registration of expanded.registrations) {
+        const logicalId = registration.logicalProfileId;
+        const profile = this.data.config.profiles[logicalId];
+        if (profile && !profile.enabled) continue;
+        const registeredIds = snapshot === undefined ? undefined : new Set(snapshot[registration.providerId] ?? []);
+        const models = (registration.providerConfig.models ?? []).filter((model) => registeredIds === undefined || registeredIds.has(model.id));
+        if (models.length === 0) continue;
+        let group = groups.get(logicalId);
+        if (!group) {
+          group = {
+            logicalId,
+            name: profile?.name?.trim() || registration.providerConfig.name?.trim() || logicalId,
+            models: [],
+          };
+          groups.set(logicalId, group);
+        }
+        for (const model of models) {
+          if (group.models.some((existing) => existing.model === model.id)) continue;
+          group.models.push({
+            provider: registration.providerId,
+            model: model.id,
+            ...(model.name && model.name !== model.id ? { name: model.name } : {}),
+          });
+        }
+      }
+      return [...groups.values()]
+        .filter((group) => group.models.length > 0)
+        .map((group) => ({ ...group, models: group.models.sort((a, b) => a.model.localeCompare(b.model)) }))
+        .sort((a, b) => a.name.localeCompare(b.name) || a.logicalId.localeCompare(b.logicalId));
+    } catch {
+      return [];
+    }
+  }
+
+  private buildFallbackProviders(): FallbackProviderChoice[] {
+    const excluded = new Set<string>();
+    if (this.draft.originalId) excluded.add(this.draft.originalId);
+    if (this.draft.id.trim()) excluded.add(this.draft.id.trim());
+    return this.buildFallbackCatalog().filter((provider) => !excluded.has(provider.logicalId));
+  }
+
+  private filteredFallbackProviders(): FallbackProviderChoice[] {
+    const query = this.fallbackProviderQuery.trim().toLowerCase();
+    if (!query) return this.fallbackProviders;
+    return this.fallbackProviders.filter((provider) =>
+      provider.name.toLowerCase().includes(query) ||
+      provider.logicalId.toLowerCase().includes(query) ||
+      provider.models.some((model) => model.model.toLowerCase().includes(query) || (model.name ?? "").toLowerCase().includes(query)),
+    );
+  }
+
+  private filteredFallbackModels(provider: FallbackProviderChoice): FallbackModelChoice[] {
+    const query = this.fallbackModelQuery.trim().toLowerCase();
+    if (!query) return provider.models;
+    return provider.models.filter((model) => model.model.toLowerCase().includes(query) || (model.name ?? "").toLowerCase().includes(query));
+  }
+
+  private selectedFallbackProvider(): FallbackProviderChoice | undefined {
+    return this.fallbackPickerProviderId ? this.fallbackProviders.find((provider) => provider.logicalId === this.fallbackPickerProviderId) : undefined;
+  }
+
+  private matchFallbackProviderForTarget(target: { provider: string; model: string }): FallbackProviderChoice | undefined {
+    for (const provider of this.fallbackProviders) {
+      if (provider.models.some((model) => model.model === target.model && (model.provider === target.provider || provider.logicalId === target.provider))) {
+        return provider;
+      }
+    }
+    return this.fallbackProviders.find((provider) => provider.logicalId === target.provider);
+  }
+
+  private openFallbackProviderPicker(index: number): void {
+    const targets = this.fallbackTargets();
+    if (index >= targets.length && targets.length >= MAX_FALLBACK_TARGETS) {
+      this.notice = { type: "error", message: `fallback.targets supports at most ${MAX_FALLBACK_TARGETS} targets` };
+      return;
+    }
+    this.fallbackProviders = this.buildFallbackProviders();
+    this.fallbackSelected = index < targets.length ? index + 1 : targets.length + 1;
+    this.fallbackPickerIndex = index;
+    this.fallbackPickerProviderId = undefined;
+    this.fallbackProviderSelected = 0;
+    this.fallbackModelSelected = 0;
+    this.fallbackProviderQuery = "";
+    this.fallbackModelQuery = "";
+    this.notice = undefined;
+    const target = index < targets.length ? targets[index] : undefined;
+    if (target) {
+      const provider = this.matchFallbackProviderForTarget(target);
+      if (provider) {
+        this.fallbackProviderSelected = Math.max(0, this.fallbackProviders.indexOf(provider));
+      } else {
+        this.notice = {
+          type: "warning",
+          message: `Saved target ${target.provider}/${target.model} is not in the registered provider list. Pick another provider or press m for manual entry.`,
+        };
+      }
+    }
+    this.formSubView = "fallbackProvider";
+  }
+
+  private beginManualFallbackFromPicker(): void {
+    const index = this.fallbackPickerIndex;
+    this.resetFallbackPicker();
+    this.formSubView = "fallback";
+    if (index === undefined) return;
+    if (index >= this.fallbackTargets().length) this.beginManualFallbackAdd();
+    else this.beginManualFallbackTargetEdit(index);
+  }
+
+  private handleFallbackProviderInput(data: string): void {
+    this.notice = undefined;
+    const choices = this.filteredFallbackProviders();
+    const showManualRow = this.fallbackProviderQuery.length === 0;
+    const totalRows = choices.length + (showManualRow ? 1 : 0);
+    this.fallbackProviderSelected = clampIndex(this.fallbackProviderSelected, totalRows);
+    if (matchesKey(data, Key.escape)) {
+      this.resetFallbackPicker();
+      this.formSubView = "fallback";
+      return;
+    }
+    if (matchesKey(data, Key.up)) {
+      this.fallbackProviderSelected = Math.max(0, this.fallbackProviderSelected - 1);
+      return;
+    }
+    if (matchesKey(data, Key.down)) {
+      this.fallbackProviderSelected = Math.min(Math.max(0, totalRows - 1), this.fallbackProviderSelected + 1);
+      return;
+    }
+    if (isConfirm(data)) {
+      if (showManualRow && this.fallbackProviderSelected >= choices.length) {
+        this.beginManualFallbackFromPicker();
+        return;
+      }
+      const choice = choices[this.fallbackProviderSelected];
+      if (!choice) return;
+      this.fallbackPickerProviderId = choice.logicalId;
+      this.fallbackProviderQuery = "";
+      this.fallbackProviderSelected = Math.max(0, this.fallbackProviders.indexOf(choice));
+      this.fallbackModelSelected = 0;
+      const index = this.fallbackPickerIndex;
+      const target = index !== undefined && index < this.fallbackTargets().length ? this.fallbackTargets()[index] : undefined;
+      if (target) {
+        const matchesChoice = target.provider === choice.logicalId || choice.models.some((model) => model.provider === target.provider);
+        const matchIndex = matchesChoice
+          ? choice.models.findIndex((model) => model.model === target.model && (model.provider === target.provider || target.provider === choice.logicalId))
+          : -1;
+        if (matchIndex >= 0) this.fallbackModelSelected = matchIndex;
+      }
+      this.fallbackModelQuery = "";
+      this.formSubView = "fallbackModel";
+      return;
+    }
+    if (matchesKey(data, Key.backspace)) {
+      this.fallbackProviderQuery = this.fallbackProviderQuery.slice(0, -1);
+      this.fallbackProviderSelected = 0;
+      return;
+    }
+    if (isPrintableInput(data)) {
+      this.fallbackProviderQuery += data;
+      this.fallbackProviderSelected = 0;
+    }
+  }
+
+  private handleFallbackModelInput(data: string): void {
+    this.notice = undefined;
+    const provider = this.selectedFallbackProvider();
+    if (!provider || this.fallbackPickerIndex === undefined) {
+      this.resetFallbackPicker();
+      this.formSubView = "fallback";
+      return;
+    }
+    const choices = this.filteredFallbackModels(provider);
+    const showManualRow = this.fallbackModelQuery.length === 0;
+    const totalRows = choices.length + (showManualRow ? 1 : 0);
+    this.fallbackModelSelected = clampIndex(this.fallbackModelSelected, totalRows);
+    if (matchesKey(data, Key.escape)) {
+      this.fallbackModelQuery = "";
+      this.formSubView = "fallbackProvider";
+      return;
+    }
+    if (matchesKey(data, Key.up)) {
+      this.fallbackModelSelected = Math.max(0, this.fallbackModelSelected - 1);
+      return;
+    }
+    if (matchesKey(data, Key.down)) {
+      this.fallbackModelSelected = Math.min(Math.max(0, totalRows - 1), this.fallbackModelSelected + 1);
+      return;
+    }
+    if (isConfirm(data)) {
+      if (showManualRow && this.fallbackModelSelected >= choices.length) {
+        this.beginManualFallbackFromPicker();
+        return;
+      }
+      const choice = choices[this.fallbackModelSelected];
+      if (!choice) return;
+      if (this.commitFallbackTarget(this.fallbackPickerIndex, { provider: choice.provider, model: choice.model })) {
+        this.resetFallbackPicker();
+        this.formSubView = "fallback";
+      }
+      return;
+    }
+    if (matchesKey(data, Key.backspace)) {
+      this.fallbackModelQuery = this.fallbackModelQuery.slice(0, -1);
+      this.fallbackModelSelected = 0;
+      return;
+    }
+    if (isPrintableInput(data)) {
+      this.fallbackModelQuery += data;
+      this.fallbackModelSelected = 0;
+    }
+  }
+
+  private fallbackPickerTargetLabel(): string {
+    const index = this.fallbackPickerIndex;
+    if (index === undefined) return "";
+    return index < this.fallbackTargets().length ? `target ${index + 1}` : "new target";
+  }
+
+  private renderFallbackProviderForm(width: number): string[] {
+    const t = this.theme();
+    const inner = Math.max(20, width - 4);
+    const choices = this.filteredFallbackProviders();
+    const showManualRow = this.fallbackProviderQuery.length === 0;
+    const totalRows = choices.length + (showManualRow ? 1 : 0);
+    this.fallbackProviderSelected = clampIndex(this.fallbackProviderSelected, totalRows);
+    const budget = overlayHeightBudget();
+    const contentBudget = Math.max(4, budget - 2);
+    const query = this.fallbackProviderQuery;
+    const preLines = 3 + (query ? 1 : 0);
+    const postLines = 3;
+    let maxRows = Math.max(1, contentBudget - preLines - postLines);
+    let start = 0;
+    let end = totalRows;
+    let scrollLine = "";
+    if (totalRows > maxRows) {
+      maxRows = Math.max(1, maxRows - 1);
+      const window = visibleWindow(totalRows, this.fallbackProviderSelected, maxRows);
+      start = window.start;
+      end = window.end;
+      scrollLine = `${start > 0 ? "↑" : " "} ${start + 1}-${end} of ${totalRows} entries ${end < totalRows ? "↓" : " "}`;
+    }
+    const lines: string[] = [
+      this.formTitleLine("Provider Fallback · Select provider", width),
+      padLine(t.muted("Choose another registered endpoint. Only providers with registered enabled models are listed."), width),
+    ];
+    if (query) lines.push(padLine(`search: ${query}${t.accent("▌")}`, width));
+    lines.push(padLine("", width));
+    let selectedLine = -1;
+    const nameWidth = Math.min(22, Math.max(10, inner - 26));
+    for (let index = start; index < end; index += 1) {
+      const selected = index === this.fallbackProviderSelected;
+      const marker = selected ? t.accent("→ ") : "  ";
+      if (index >= choices.length) {
+        const manual = "+ Manual provider/model entry…";
+        lines.push(padLine(`${marker}${selected ? t.accent(manual) : t.muted(manual)}`, width));
+      } else {
+        const choice = choices[index]!;
+        const count = choice.models.length;
+        const name = fitCell(choice.name, nameWidth);
+        const meta = `${choice.logicalId} · ${count} model${count === 1 ? "" : "s"}`;
+        lines.push(padLine(`${marker}${selected ? t.accent(name) : name} ${t.dim(meta)}`, width));
+      }
+      if (selected) selectedLine = lines.length - 1;
+    }
+    if (scrollLine) lines.push(padLine(t.muted(`  ${scrollLine}`), width));
+    lines.push(padLine("", width));
+    if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
+    else if (choices.length === 0) {
+      lines.push(padLine(t.muted(query ? `No providers match "${query}".` : "No registered fallback providers. Enable or refresh another endpoint, or choose Manual entry below."), width));
+    } else {
+      lines.push(padLine(t.muted(`${choices.length} provider${choices.length === 1 ? "" : "s"}${query ? " matching" : ""} · ${this.fallbackPickerTargetLabel()}`), width));
+    }
+    lines.push(padLine(t.dim("enter choose · type filter · esc back"), width));
+    return [
+      boxTop(width, t),
+      ...lines.map((line, lineIndex) => frameLine(line, width, t, lineIndex === selectedLine ? t.selectionBg : t.panelBg)),
+      boxBottom(width, t),
+    ];
+  }
+
+  private renderFallbackModelForm(width: number): string[] {
+    const provider = this.selectedFallbackProvider();
+    if (!provider) {
+      this.formSubView = "fallbackProvider";
+      return this.renderFallbackProviderForm(width);
+    }
+    const t = this.theme();
+    const inner = Math.max(20, width - 4);
+    const choices = this.filteredFallbackModels(provider);
+    const showManualRow = this.fallbackModelQuery.length === 0;
+    const totalRows = choices.length + (showManualRow ? 1 : 0);
+    this.fallbackModelSelected = clampIndex(this.fallbackModelSelected, totalRows);
+    const budget = overlayHeightBudget();
+    const contentBudget = Math.max(4, budget - 2);
+    const query = this.fallbackModelQuery;
+    const preLines = 3 + (query ? 1 : 0);
+    const postLines = 3;
+    let maxRows = Math.max(1, contentBudget - preLines - postLines);
+    let start = 0;
+    let end = totalRows;
+    let scrollLine = "";
+    if (totalRows > maxRows) {
+      maxRows = Math.max(1, maxRows - 1);
+      const window = visibleWindow(totalRows, this.fallbackModelSelected, maxRows);
+      start = window.start;
+      end = window.end;
+      scrollLine = `${start > 0 ? "↑" : " "} ${start + 1}-${end} of ${totalRows} entries ${end < totalRows ? "↓" : " "}`;
+    }
+    const lines: string[] = [
+      this.formTitleLine(`Select model · ${provider.name}`, width),
+      padLine(t.muted(`Provider ${provider.logicalId}. Only registered enabled models from saved config are listed; disabled or excluded models stay hidden.`), width),
+    ];
+    if (query) lines.push(padLine(`search: ${query}${t.accent("▌")}`, width));
+    lines.push(padLine("", width));
+    let selectedLine = -1;
+    for (let index = start; index < end; index += 1) {
+      const selected = index === this.fallbackModelSelected;
+      const marker = selected ? t.accent("→ ") : "  ";
+      if (index >= choices.length) {
+        const manual = "+ Manual provider/model entry…";
+        lines.push(padLine(`${marker}${selected ? t.accent(manual) : t.muted(manual)}`, width));
+      } else {
+        const choice = choices[index]!;
+        lines.push(padLine(`${marker}${selected ? t.accent(choice.model) : choice.model}`, width));
+      }
+      if (selected) selectedLine = lines.length - 1;
+    }
+    if (scrollLine) lines.push(padLine(t.muted(`  ${scrollLine}`), width));
+    lines.push(padLine("", width));
+    if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
+    else if (choices.length === 0) {
+      lines.push(padLine(t.muted(query ? `No models match "${query}".` : `No registered enabled models for ${provider.logicalId}.`), width));
+    } else {
+      lines.push(padLine(t.muted(`${choices.length} model${choices.length === 1 ? "" : "s"}${query ? " matching" : ""} · ${this.fallbackPickerTargetLabel()}`), width));
+    }
+    lines.push(padLine(t.dim("enter select · type filter · esc back"), width));
+    return [
+      boxTop(width, t),
+      ...lines.map((line, lineIndex) => frameLine(line, width, t, lineIndex === selectedLine ? t.selectionBg : t.panelBg)),
+      boxBottom(width, t),
+    ];
+  }
+
+  private commitFallbackTarget(index: number, target: { provider: string; model: string }): boolean {
+    const profileId = this.draft.id || "endpoint";
+    const targets = this.fallbackTargets().map((item) => ({ ...item }));
+    try {
+      const parsed = normalizeFallbackConfig({ enabled: false, targets: [target] }, profileId).targets[0]!;
+      const catalog = this.buildFallbackCatalog();
+      const parsedKey = canonicalFallbackTarget(catalog, parsed);
+      const duplicate = targets.findIndex((existing, targetIndex) => {
+        if (targetIndex === index) return false;
+        const canonical = canonicalFallbackTarget(catalog, existing);
+        return canonical.provider === parsedKey.provider && canonical.model === parsedKey.model;
+      });
       if (duplicate >= 0) throw new Error(`Profile ${profileId}: duplicate fallback target "${parsed.provider}/${parsed.model}"`);
       if (index >= targets.length) {
         if (targets.length >= MAX_FALLBACK_TARGETS) throw new Error(`Profile ${profileId}: fallback.targets supports at most ${MAX_FALLBACK_TARGETS} targets`);
@@ -1744,6 +2156,21 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
       const normalized = normalizeFallbackConfig({ enabled: this.draft.fallback?.enabled ?? false, targets }, profileId);
       this.draft.fallback = { enabled: normalized.enabled, targets: normalized.targets };
       this.fallbackSelected = Math.min(index + 1, normalized.targets.length);
+      this.notice = undefined;
+      return true;
+    } catch (error) {
+      this.notice = { type: "error", message: error instanceof Error ? error.message : String(error) };
+      return false;
+    }
+  }
+
+  private applyFallbackTargetEdit(index: number, value: string): void {
+    const profileId = this.draft.id || "endpoint";
+    const trimmed = value.trim();
+    try {
+      if (!trimmed) throw new Error(`Profile ${profileId}: fallback target must use provider/model format`);
+      const parsed = normalizeFallbackConfig({ enabled: false, targets: [trimmed] }, profileId).targets[0]!;
+      this.commitFallbackTarget(index, parsed);
     } catch (error) {
       this.notice = { type: "error", message: error instanceof Error ? error.message : String(error) };
     }
@@ -2867,6 +3294,29 @@ function isDown(data: string): boolean {
 
 function isConfirm(data: string): boolean {
   return matchesKey(data, Key.enter) || data === "\r" || data === "\n";
+}
+
+function canonicalFallbackTarget(catalog: FallbackProviderChoice[], target: { provider: string; model: string }): { provider: string; model: string } {
+  // Mirror applyFallbacksToPrepared: exact physical provider id first, then logical profile id.
+  for (const provider of catalog) {
+    for (const model of provider.models) {
+      if (model.provider === target.provider && model.model === target.model) return { provider: model.provider, model: model.model };
+    }
+  }
+  for (const provider of catalog) {
+    if (provider.logicalId !== target.provider) continue;
+    const model = provider.models.find((item) => item.model === target.model);
+    if (model) return { provider: model.provider, model: model.model };
+  }
+  return { provider: target.provider, model: target.model };
+}
+
+function isPrintableInput(data: string): boolean {
+  if (!data || data.startsWith("\x1b")) return false;
+  for (const char of data) {
+    if (char < " " || char === "\x7f") return false;
+  }
+  return true;
 }
 
 function clampIndex(index: number, total: number): number {
