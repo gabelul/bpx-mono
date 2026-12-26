@@ -20,7 +20,7 @@ Small, sharp extensions for [pi](https://pi.dev), the minimal terminal coding ha
 | Extension | What it does | Install |
 |---|---|---|
 | **[@booplex/bpx-consult](packages/bpx-consult/)**<br>a council of AI advisors | Run a cheap, fast model as your working agent and keep a stronger one on the bench to steer it — a solo second opinion, a full council, or two models debating the hard calls. Senior judgment on tap, paid for only when it counts.<br>[README](packages/bpx-consult/README.md) · [SPEC](packages/bpx-consult/SPEC.md) | `pi install npm:@booplex/bpx-consult` |
-| **[@booplex/bpx-endpoints](packages/bpx-endpoints/)**<br>every model endpoint, one command | Manage model endpoints — OpenAI-compatible proxies, self-hosted boxes, regional gateways — through a single `/endpoints` command: discovery, models.dev metadata, generated config, and a Pi-native TUI.<br>[README](packages/bpx-endpoints/README.md) | `pi install npm:@booplex/bpx-endpoints` |
+| **[@booplex/bpx-endpoints](packages/bpx-endpoints/)**<br>every model endpoint, one command | Manage model endpoints — OpenAI-compatible proxies, self-hosted boxes, regional gateways — through a single `/endpoints` command: discovery, models.dev metadata, generated config, a Pi-native editor for models and retries, cross-provider fallback, cross-process queueing and an optional remote coordinator.<br>[README](packages/bpx-endpoints/README.md) | `pi install npm:@booplex/bpx-endpoints` |
 
 More on the way — the house is built to hold them.
 
@@ -36,6 +36,7 @@ Take whichever extension you want — you don't need the whole monorepo. The cle
 
 ```bash
 pi install npm:@booplex/bpx-consult
+pi install npm:@booplex/bpx-endpoints
 ```
 
 Restart your pi session and its tools and slash commands wire themselves in. Config and usage live in each package's own README.
@@ -44,6 +45,7 @@ Want to try one before you commit to it? Load it for a single session — no ins
 
 ```bash
 pi -e npm:@booplex/bpx-consult
+pi -e npm:@booplex/bpx-endpoints
 ```
 
 Prefer source? Pull it from GitHub, or from a local clone if you're hacking on it:
@@ -51,6 +53,7 @@ Prefer source? Pull it from GitHub, or from a local clone if you're hacking on i
 ```bash
 pi install git:github.com/gabelul/bpx-mono     # from GitHub
 pi install ./packages/bpx-consult              # from a local checkout
+pi install ./packages/bpx-endpoints            # same for endpoints
 ```
 
 Tack `-l` onto any of these to scope the install to the current project (`.pi/`) instead of your global `~/.pi/agent/`. Once things are in: `pi list` shows what you've got, `pi config` toggles them on and off, and `pi remove` clears them out.
