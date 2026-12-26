@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.8.0](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.7.0...bpx-endpoints-v0.8.0) (2026-12-26)
+
+
+### Features
+
+* **endpoints:** add retry editor to endpoint form ([a171da5](https://github.com/gabelul/bpx-mono/commit/a171da530cc981c390e3c05c122f500224b8c2b5))
+* **endpoints:** edit fallback and coordinator in UI ([c348869](https://github.com/gabelul/bpx-mono/commit/c34886934c66b77219577310d79b2f4c3f8777f7))
+* **endpoints:** expand endpoint and model editor UI ([6e048c2](https://github.com/gabelul/bpx-mono/commit/6e048c243edc60382654e4c42a107aa9324945a5))
+* **endpoints:** retry transient provider failures automatically ([62a23d0](https://github.com/gabelul/bpx-mono/commit/62a23d031d88a346886ea2042d4673d2ad5fc321))
+
+
+### Bug Fixes
+
+* **endpoints:** retry provider concurrency-busy errors ([fa69c30](https://github.com/gabelul/bpx-mono/commit/fa69c30869ce58b36e271cd3db82618bf4c37d48))
+* **endpoints:** tighten busy errors and retry status UI ([7ce5e27](https://github.com/gabelul/bpx-mono/commit/7ce5e2782ee4146a14cae824fdb5f987f8c258fc))
+
 ## [0.7.0](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.6.0...bpx-endpoints-v0.7.0) (2026-12-19)
 
 
