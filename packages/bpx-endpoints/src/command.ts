@@ -36,6 +36,9 @@ import { attachQueueToProvider, clearQueueRuntimeForProvider, createDirectStream
 import { configureRequestLimitRuntime, getRequestLimitStats, resolveProfileIdForProvider, wrapStreamSimpleWithRequestLimits } from "./request-limits-runtime.js";
 import { MIB, formatBytes, normalizeRequestLimitsConfig, resolveRequestLimits } from "./request-limits.js";
 import { createFallbackStreamSimple, type FallbackTargetStream } from "./fallback.js";
+import { createRetryingStreamSimple } from "./retry.js";
+import { resolveEndpointRetryConfig } from "./retry-config.js";
+import { registerProviderStreamSimple, unregisterProviderStreamSimple, type ProviderStreamSimple } from "./provider-stream-dispatch.js";
 import { derivedProviderId, expandQueuedProviderRegistrations, type PhysicalProviderRegistration } from "./provider-registrations.js";
 import { queueTransportMode, resolveEndpointQueueConfig } from "./queue-config.js";
 import { SchedulerRuntime } from "./scheduler/client.js";
@@ -82,6 +85,7 @@ function unregisterProfileProviders(pi: ExtensionAPI, profileId: string): void {
   for (const providerId of new Set([profileId, ...tracked])) {
     pi.unregisterProvider(providerId);
     clearQueueRuntimeForProvider(providerId);
+    unregisterProviderStreamSimple(providerId);
     registeredProviderState.ids.delete(providerId);
   }
   registeredProviderState.byProfile.delete(profileId);
@@ -260,6 +264,7 @@ async function applyProviderRegistrations(input: {
     if (failed) {
       for (const entry of pending) {
         clearQueueRuntimeForProvider(entry.registration.providerId);
+        unregisterProviderStreamSimple(entry.registration.providerId);
         input.pi.unregisterProvider(entry.registration.providerId);
       }
       continue;
@@ -287,17 +292,51 @@ async function applyProviderRegistrations(input: {
       };
     }
   }
+  // Same-provider retry applies to unqueued managed endpoints; queued
+  // profiles keep the scheduler's own retry budget.
+  for (const entry of prepared) {
+    const logicalProfile = input.managed?.profiles[entry.registration.logicalProfileId];
+    if (!logicalProfile || resolveEndpointQueueConfig(logicalProfile)) continue;
+    const retry = resolveEndpointRetryConfig(logicalProfile);
+    if (!retry.enabled || retry.maxRetries <= 0) continue;
+    const api = entry.config.api ?? entry.registration.api;
+    const original =
+      typeof entry.config.streamSimple === "function"
+        ? entry.config.streamSimple
+        : createDirectStreamSimple(api);
+    if (!original) continue;
+    entry.config = {
+      ...entry.config,
+      streamSimple: createRetryingStreamSimple({
+        stream: original as unknown as ProviderStreamSimple,
+        label: entry.registration.providerId,
+        maxRetries: retry.maxRetries,
+        baseDelayMs: retry.baseDelayMs,
+      }) as unknown as typeof entry.config.streamSimple,
+    };
+  }
   issues.push(...(await applyFallbacksToPrepared({ prepared, effective: input.effective, managed: input.managed })));
 
   const registeredIds = new Set<string>();
   for (const entry of prepared) {
-    input.pi.registerProvider(entry.registration.providerId, entry.config);
+    const config = { ...entry.config };
+    const api = config.api ?? entry.registration.api;
+    unregisterProviderStreamSimple(entry.registration.providerId);
+    if (typeof config.streamSimple === "function" && api) {
+      config.streamSimple = registerProviderStreamSimple(
+        entry.registration.providerId,
+        api,
+        config.streamSimple as unknown as ProviderStreamSimple,
+      ) as unknown as typeof config.streamSimple;
+    }
+    input.pi.registerProvider(entry.registration.providerId, config);
     registeredIds.add(entry.registration.providerId);
   }
   for (const previousId of [...registeredProviderState.ids]) {
     if (registeredIds.has(previousId)) continue;
     input.pi.unregisterProvider(previousId);
     clearQueueRuntimeForProvider(previousId);
+    unregisterProviderStreamSimple(previousId);
   }
   registeredProviderState.ids = registeredIds;
   registeredProviderState.byProfile = byProfile;
@@ -317,6 +356,7 @@ export async function registerGeneratedProviders(pi: ExtensionAPI): Promise<Load
     for (const previousId of [...registeredProviderState.ids]) {
       pi.unregisterProvider(previousId);
       clearQueueRuntimeForProvider(previousId);
+      unregisterProviderStreamSimple(previousId);
     }
     registeredProviderState.ids = new Set();
     registeredProviderState.byProfile = new Map();
@@ -1149,6 +1189,7 @@ async function registerEffectiveProviders(
     if (!applied.registeredIds.has(providerId)) {
       pi.unregisterProvider(providerId);
       clearQueueRuntimeForProvider(providerId);
+      unregisterProviderStreamSimple(providerId);
     }
   }
 }

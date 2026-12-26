@@ -23,6 +23,7 @@ import { type Static, type TObject, Type } from "typebox";
 import { Value } from "typebox/value";
 import { normalizeQueueConfig } from "./queue-config.js";
 import { normalizeRequestLimitsConfig } from "./request-limits.js";
+import { normalizeRetryConfig } from "./retry-config.js";
 import type { EndpointProfile, ManagedConfig, RequestLimitsConfig } from "./types.js";
 
 // ---------------------------------------------------------------------------
@@ -89,6 +90,15 @@ const FallbackSchema = Type.Object(
 	{ additionalProperties: true },
 );
 
+const RetrySchema = Type.Object(
+	{
+		enabled: Type.Optional(Type.Boolean()),
+		maxRetries: Type.Optional(Type.Integer({ minimum: 0, maximum: 10 })),
+		baseDelayMs: Type.Optional(Type.Integer({ minimum: 0, maximum: 60_000 })),
+	},
+	{ additionalProperties: true },
+);
+
 const EndpointProfileSchema = Type.Object(
 	{
 		id: Type.Optional(Type.String()),
@@ -121,6 +131,7 @@ const EndpointProfileSchema = Type.Object(
 		),
 		queue: Type.Optional(QueueSchema),
 		fallback: Type.Optional(FallbackSchema),
+		retry: Type.Optional(RetrySchema),
 	},
 	{ additionalProperties: true },
 );
@@ -191,6 +202,7 @@ export function normalizeProfile(input: {
 	requestLimits?: RequestLimitsConfig;
 	queue?: unknown;
 	fallback?: unknown;
+	retry?: unknown;
 }): EndpointProfile {
 	const profile: EndpointProfile = {
 		id: input.id,
@@ -218,6 +230,7 @@ export function normalizeProfile(input: {
 		...(input.requestLimits !== undefined ? { requestLimits: normalizeRequestLimitsConfig(input.requestLimits, input.id) } : {}),
 		...(input.queue !== undefined ? { queue: normalizeQueueConfig(input.queue, input.id) } : {}),
 		...(input.fallback !== undefined ? { fallback: normalizeFallbackConfig(input.fallback, input.id) } : {}),
+		...(input.retry !== undefined ? { retry: normalizeRetryConfig(input.retry, input.id) } : {}),
 	};
 	validateProfile(profile);
 	return profile;
@@ -266,6 +279,7 @@ export function parseManagedConfig(value: unknown): ManagedConfig {
 			requestLimits: raw.requestLimits as RequestLimitsConfig | undefined,
 			queue: raw.queue,
 			fallback: raw.fallback,
+			retry: raw.retry,
 		});
 	}
 

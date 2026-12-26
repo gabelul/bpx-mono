@@ -122,6 +122,15 @@ export interface EndpointFallbackConfig {
   targets: FallbackTarget[];
 }
 
+export interface EndpointRetryConfig {
+  /** Default true; false passes provider errors through unchanged. */
+  enabled?: boolean;
+  /** Same-provider retries after the first failed attempt (default 2). */
+  maxRetries?: number;
+  /** First backoff delay in ms, doubled per retry (default 1000). */
+  baseDelayMs?: number;
+}
+
 export interface RequestLimitsConfig {
   /** Explicitly turn request-limit handling on or off. Absent requestLimits means off unless a model inputLimits cap exists. */
   enabled?: boolean;
@@ -163,6 +172,8 @@ export interface EndpointProfile {
   queue?: EndpointQueueConfig;
   /** Optional explicit ordered provider/model fallback targets. */
   fallback?: EndpointFallbackConfig;
+  /** Optional same-provider automatic retry for pre-output transient failures. */
+  retry?: EndpointRetryConfig;
 }
 
 export type EndpointAuthMode = "none" | "environment" | "literal" | "command";
@@ -197,6 +208,7 @@ export interface EndpointDraft {
   /** Opaque round-trip fields preserved while editing unrelated form values. */
   queueCoordinator?: QueueCoordinatorConfig;
   fallback?: EndpointFallbackConfig;
+  retry?: EndpointRetryConfig;
   requestLimits?: RequestLimitsConfig;
 }
 

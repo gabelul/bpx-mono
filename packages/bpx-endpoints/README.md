@@ -143,6 +143,7 @@ The daemon inspects non-2xx `429` responses before forwarding them and classifie
 - Retries only happen before any response bytes reach the client. Once streaming content has started it is never automatically replayed.
 - Lease mode reports pre-output stream errors to the daemon; the same classification/requeue/cooldown policy applies using the error text, and quota/billing/auth wording still passes through.
 - Adapter/SDK retries are explicitly disabled (`maxRetries: 0`) for queued providers so the scheduler's attempt count is the real upstream count; Pi's own agent-level auto-retry still applies after a forwarded error, bounded by Pi's settings.
+- Same-provider retry (below) is skipped for queue-enabled profiles so the scheduler remains the only retry owner there.
 
 ### Supported transports
 
@@ -172,6 +173,27 @@ Per-model `api` overrides are supported while queueing is on. After generated an
 - Every model API must be proxy- or lease-supported; an unsupported per-model API blocks the profile with `queue_unsupported_transport`.
 
 Per-model `baseUrl` overrides are stripped from generated config as before; provider-level `baseUrl` is used for the route.
+
+### Automatic retry for transient provider failures
+
+Unqueued managed endpoints retry pre-output transport failures on the same provider. This is on by default with **2 retries** and a **1000 ms** base delay that doubles each attempt (with slight jitter). Override per profile in `bpx-endpoints.json`:
+
+```json
+"retry": {
+  "enabled": true,
+  "maxRetries": 2,
+  "baseDelayMs": 1000
+}
+```
+
+`maxRetries` is 0–10; `baseDelayMs` is 0–60000. Set `"enabled": false` to turn it off for a paid endpoint you'd rather fail fast on.
+
+- Retries connection resets/refusals, socket hangups, temporary DNS failures, explicit provider timeouts, 5xx/overloaded errors and streams that end without a completion event. Auth, billing, quota, context overflow, cancellation and local request-limit failures pass through untouched.
+- 429s are not retried by this wrapper — the scheduler owns them for queued profiles (with `Retry-After`) and Pi's agent policy handles them otherwise.
+- Only failures before any content event are retried. The wrapper buffers the provider's `start` event, discards it on a failed attempt, drains the failed stream (releasing any queue slot before the next attempt), and never replays streamed text, thinking or tool calls.
+- Caller cancellation aborts the in-flight attempt and any backoff sleep. Adapter retries stay at `maxRetries: 0` while this wrapper runs, so its attempt count is the real provider-attempt count.
+- Pi's own agent-level auto-retry still applies after a forwarded final error, bounded by Pi's `retry` settings (default 3 tries with a 2s base delay). Our transport retries sit inside one Pi attempt, so the worst-case request count is their product; a prolonged outage still surfaces an error rather than retrying forever.
+- Stream handlers register through one API-wide dispatcher keyed by `model.provider`; endpoints sharing an API keep their own retry/limit/fallback wrappers, and non-managed providers on that API fall through to the built-in adapter.
 
 ### Cross-provider fallback
 

@@ -72,6 +72,7 @@ export function endpointDraftFromProfile(profile: EndpointProfile): EndpointDraf
     queueRetryDelayMs: String(queue.retryDelayMs),
     ...(profile.queue?.coordinator ? { queueCoordinator: profile.queue.coordinator } : {}),
     ...(profile.fallback ? { fallback: profile.fallback } : {}),
+    ...(profile.retry ? { retry: structuredClone(profile.retry) } : {}),
     ...(profile.requestLimits ? { requestLimits: structuredClone(profile.requestLimits) } : {}),
   };
 }
@@ -133,6 +134,7 @@ export function profileFromEndpointDraft(draft: EndpointDraft): EndpointProfile 
     headers,
     queue,
     ...(draft.fallback ? { fallback: draft.fallback } : {}),
+    ...(draft.retry ? { retry: draft.retry } : {}),
     ...(draft.requestLimits ? { requestLimits: draft.requestLimits } : {}),
     reasoningEfforts: parseModelIds(draft.reasoningEfforts),
     discovery: draft.discoveryMode === "manual"

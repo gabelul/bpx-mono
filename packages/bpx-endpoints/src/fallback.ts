@@ -11,7 +11,7 @@
 
 import type { Api, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/compat";
-import { classifyRateLimit } from "./scheduler/errors.js";
+import { isTransientProviderFailure } from "./provider-errors.js";
 
 type StreamFn = (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => AssistantMessageEventStream | AsyncIterable<any>;
 
@@ -147,7 +147,7 @@ async function pumpFallback(input: CreateFallbackStreamInput & {
 			if (sourceError) {
 				const message = sourceError.error?.errorMessage ?? "provider stream error";
 				if (terminalPushed) return;
-				const aborted = sourceError.reason === "aborted" || sourceError.error?.stopReason === "aborted" || isCancellationMessage(message);
+				const aborted = sourceError.reason === "aborted" || sourceError.error?.stopReason === "aborted";
 				const eligible = !aborted && !combinedSignal.aborted && fallbackEligible(message, combinedSignal);
 				if (eligible && index + 1 < attempts.length) {
 					lastError = message;
@@ -227,16 +227,7 @@ function fallbackOptions(
 
 /** Only classify transient failures as fallback-worthy; permanent billing/auth/quota never fall back. */
 export function fallbackEligible(message: string, signal?: AbortSignal): boolean {
-	if (signal?.aborted) return false;
-	if (!message) return false;
-	if (isCancellationMessage(message)) return false;
-	const classification = classifyRateLimit(message);
-	if (classification.kind === "quota" || classification.kind === "billing" || classification.kind === "auth") return false;
-	if (classification.retryable) return true;
-	if (/\b(?:invalid\s+api\s+key|unauthorized|forbidden|authentication|billing|quota|insufficient_quota|payment|credit\s+balance|account\s+(?:is\s+)?(?:suspended|disabled))\b/i.test(message)) {
-		return false;
-	}
-	return /\b(?:429|500|502|503|504|529)\b|overloaded|service\s+unavailable|temporar(?:y|ily)|timed?\s*out|timeout|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket\s+hang\s+up|network\s+error|fetch\s+failed/i.test(message);
+	return isTransientProviderFailure(message, signal);
 }
 
 export function targetSupportsContext(model: Model<Api>, context: Context): boolean {
@@ -274,10 +265,6 @@ function streamErrorEvent(model: Model<Api>, message: string): Event {
 			timestamp: Date.now(),
 		},
 	};
-}
-
-function isCancellationMessage(message: string): boolean {
-	return /queue_canceled|(?:request|stream|operation)\s+(?:was\s+)?(?:cancel(?:l)?ed|aborted)|\bAbortError\b/i.test(message);
 }
 
 function deadlineError(): Error {
