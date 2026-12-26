@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import type { OverlayOptions } from "@earendil-works/pi-tui";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext, ProviderConfig } from "@earendil-works/pi-coding-agent";
-import { normalizeProfile } from "./config.js";
+import { normalizeProfile, parseManagedConfig } from "./config.js";
 import { buildDoctorReport, staleReminderDays } from "./doctor.js";
 import { generateModelsConfig } from "./generator.js";
 import {
@@ -37,6 +37,7 @@ import { configureRequestLimitRuntime, getRequestLimitStats, resolveProfileIdFor
 import { MIB, formatBytes, normalizeRequestLimitsConfig, resolveRequestLimits } from "./request-limits.js";
 import { createFallbackStreamSimple, type FallbackTargetStream } from "./fallback.js";
 import { createRetryingStreamSimple } from "./retry.js";
+import { applyCustomOverrideDelta, applyManagedApiOverrideDelta } from "./model-editor.js";
 import { resolveEndpointRetryConfig } from "./retry-config.js";
 import { registerProviderStreamSimple, unregisterProviderStreamSimple, type ProviderStreamSimple } from "./provider-stream-dispatch.js";
 import { derivedProviderId, expandQueuedProviderRegistrations, type PhysicalProviderRegistration } from "./provider-registrations.js";
@@ -459,8 +460,8 @@ async function openEndpointManager(pi: ExtensionAPI, ctx: ExtensionCommandContex
   if (!data) return;
   const operations = endpointManagerOperations(pi, ctx);
   // Overlay mode is required here, not a stylistic pick: the manager nests pi
-  // dialogs (delete confirm, clone input, overrides editor, model-field
-  // prompts), and a docked (non-overlay) ctx.ui.custom component gets evicted
+  // dialogs (delete confirm, clone input, overrides editor), and a docked
+  // (non-overlay) ctx.ui.custom component gets evicted
   // from the editor slot the moment one opens — hideExtensionSelector()
   // restores the default editor, orphaning the manager. Overlays keep input
   // ownership across temporary dialogs and reclaim it afterwards. Width is
@@ -477,7 +478,7 @@ async function openEndpointManager(pi: ExtensionAPI, ctx: ExtensionCommandContex
       initialView,
       theme: overlayThemeFromPi(theme),
     });
-  }, { overlay: true, overlayOptions: centeredOverlayOptions(104, 80) });
+  }, { overlay: true, overlayOptions: centeredOverlayOptions(140, 80) });
 }
 
 async function loadEndpointManagerData(ctx: ExtensionCommandContext): Promise<EndpointManagerData | undefined> {
@@ -488,10 +489,18 @@ async function loadEndpointManagerData(ctx: ExtensionCommandContext): Promise<En
     ctx.ui.notify("bpx-endpoints.json is invalid. Use /endpoints doctor, then repair the file before editing.", "error");
     return undefined;
   }
+  let knownProviderIds: string[] = [];
+  try {
+    knownProviderIds = [...new Set(ctx.modelRegistry.getAll().map((model) => model.provider))].sort();
+  } catch {
+    knownProviderIds = [];
+  }
   return {
     config,
     cache: state.cache.value,
+    custom: state.custom.value,
     runtimeApis: getRuntimeCapabilities(ctx).adapters,
+    knownProviderIds,
     doctor: buildDoctorReport({
       configDir: paths.dir,
       managed: state.managed.value ? state.managed : { missing: false, error: state.managed.error },
@@ -528,10 +537,6 @@ function endpointManagerOperations(pi: ExtensionAPI, ctx: ExtensionCommandContex
     },
     saveModelChanges: async (profileId, changes) => {
       await saveModelChanges(pi, ctx, profileId, changes);
-      return requiredEndpointManagerData(await loadEndpointManagerData(ctx));
-    },
-    editModelFields: async (profileId, modelId) => {
-      await editModelFields(pi, ctx, profileId, modelId);
       return requiredEndpointManagerData(await loadEndpointManagerData(ctx));
     },
     editCustomOverrides: async () => {
@@ -954,72 +959,47 @@ async function offerModelSwitch(pi: ExtensionAPI, ctx: ExtensionCommandContext, 
   else ctx.ui.notify(`Could not switch to ${profileId}/${modelId}: no API key available.`, "error");
 }
 
-async function editModelFields(pi: ExtensionAPI, ctx: ExtensionCommandContext, profileId: string, modelId: string): Promise<void> {
-  const paths = getConfigPaths();
-  const managed = await loadManagedConfig(paths);
-  if (!managed.value) {
-    ctx.ui.notify(managed.error ?? "No bpx-endpoints.json found", "error");
-    return;
-  }
-  if (!managed.value.profiles[profileId]) {
-    ctx.ui.notify(`Profile ${profileId} not found`, "error");
-    return;
-  }
-  const loadedCustom = await loadModelsConfig(paths.custom);
-  if (loadedCustom.error) {
-    ctx.ui.notify(loadedCustom.error, "error");
-    return;
-  }
-  const custom = loadedCustom.value ?? { providers: {} };
-  const existing = custom.providers[profileId]?.modelOverrides?.[modelId];
-  const contextWindow = await promptPositiveInteger(ctx, "Context window", existing?.contextWindow);
-  if (contextWindow === undefined) return;
-  const maxTokens = await promptPositiveInteger(ctx, "Max output tokens", existing?.maxTokens);
-  if (maxTokens === undefined) return;
-  const inputCost = await promptNonNegativeNumber(ctx, "Cost input", existing?.cost?.input);
-  if (inputCost === undefined) return;
-  const outputCost = await promptNonNegativeNumber(ctx, "Cost output", existing?.cost?.output);
-  if (outputCost === undefined) return;
-  const reasoningChoice = await ctx.ui.select("Reasoning", existing?.reasoning === false ? ["false", "true"] : ["true", "false"]);
-  if (reasoningChoice === undefined) return;
-  const imageChoice = await ctx.ui.select("Image input", existing?.input?.includes("image") ? ["true", "false"] : ["false", "true"]);
-  if (imageChoice === undefined) return;
-
-  const provider = custom.providers[profileId] ?? {};
-  const modelOverrides = { ...provider.modelOverrides };
-  const previous = modelOverrides[modelId] ?? {};
-  modelOverrides[modelId] = {
-    ...previous,
-    contextWindow,
-    maxTokens,
-    cost: { ...previous.cost, input: inputCost, output: outputCost } as ModelConfig["cost"],
-    reasoning: reasoningChoice === "true",
-    input: imageChoice === "true" ? ["text", "image"] : ["text"],
-  };
-  custom.providers[profileId] = { ...provider, modelOverrides };
-  await writeModelsConfig(paths, custom);
-  const generated = await regenerateAndApply(pi, ctx, managed.value);
-  for (const issue of generated.issues) ctx.ui.notify(issue.message, issue.level === "info" ? "info" : "warning");
-  ctx.ui.notify(`Saved model fields for ${modelId} — applied to this session.`, "info");
-}
-
 /** Persist buffered model edits, then regenerate and re-register so they apply now, not at the next refresh. */
-async function saveModelChanges(pi: ExtensionAPI, ctx: ExtensionCommandContext, profileId: string, changes: ModelOverlayChanges): Promise<void> {
+export async function saveModelChanges(pi: ExtensionAPI, ctx: ExtensionCommandContext, profileId: string, changes: import("./tui.js").ModelOverlayChanges): Promise<void> {
   const paths = getConfigPaths();
   const loaded = await loadManagedConfig(paths);
-  if (!loaded.value) {
-    ctx.ui.notify(loaded.error ?? "No bpx-endpoints.json found", "error");
-    return;
-  }
+  if (!loaded.value) throw new Error(loaded.error ?? "No bpx-endpoints.json found");
   const profile = loaded.value.profiles[profileId];
-  if (!profile) {
-    ctx.ui.notify(`Profile ${profileId} not found`, "error");
-    return;
+  if (!profile) throw new Error(`Profile ${profileId} not found`);
+  let customNext: ModelsConfig | undefined;
+  let customChanged = false;
+  if (changes.overrideChanges && Object.keys(changes.overrideChanges).length > 0) {
+    const loadedCustom = await loadModelsConfig(paths.custom);
+    if (loadedCustom.error) throw new Error(`models.custom.json cannot be updated: ${loadedCustom.error}`);
+    const baseCustom: ModelsConfig = loadedCustom.value ?? { providers: {} };
+    if (!isModelsConfig(baseCustom)) throw new Error("Invalid models.custom.json: expected { providers: {...} }");
+    const result = applyCustomOverrideDelta({
+      custom: baseCustom,
+      profileId,
+      changes: changes.overrideChanges,
+      previous: changes.overridePrevious,
+    });
+    customNext = result.config;
+    customChanged = result.changed;
+    if (customChanged && !isModelsConfig(customNext)) throw new Error("Updated models.custom.json failed validation");
   }
-  profile.modelPolicy = changes.policy;
-  profile.parameterSourceSelections = Object.keys(changes.sources).length > 0 ? changes.sources : undefined;
-  await writeManagedConfig(paths, loaded.value);
-  const generated = await regenerateAndApply(pi, ctx, loaded.value);
+  let profileWithApi = profile;
+  if (changes.apiChanges && Object.keys(changes.apiChanges).length > 0) {
+    profileWithApi = applyManagedApiOverrideDelta(profile, changes.apiChanges).profile;
+  }
+  const profileNext: EndpointProfile = {
+    ...profileWithApi,
+    modelPolicy: changes.policy,
+    parameterSourceSelections: Object.keys(changes.sources).length > 0 ? { ...changes.sources } : undefined,
+  };
+  const managedNext: ManagedConfig = {
+    ...loaded.value,
+    profiles: { ...loaded.value.profiles, [profileId]: profileNext },
+  };
+  parseManagedConfig(managedNext as unknown);
+  if (customChanged && customNext) await writeModelsConfig(paths, customNext);
+  await writeManagedConfig(paths, managedNext);
+  const generated = await regenerateAndApply(pi, ctx, managedNext);
   for (const issue of generated.issues) ctx.ui.notify(issue.message, issue.level === "info" ? "info" : "warning");
   ctx.ui.notify(`Saved model settings for ${profileId} — applied to this session.`, "info");
 }
@@ -1566,26 +1546,6 @@ export function renderEndpointSummary(profile: EndpointProfile, extraLine?: stri
     if (value.startsWith("!")) lines.push(`⚠ This profile will execute a shell command for header "${name}": ${value.slice(1)}`);
   }
   return lines.join("\n");
-}
-
-async function promptPositiveInteger(ctx: ExtensionCommandContext, title: string, current?: number): Promise<number | undefined> {
-  while (true) {
-    const raw = await ctx.ui.input(title, current === undefined ? "" : String(current));
-    if (raw === undefined) return undefined;
-    const value = Number(raw);
-    if (Number.isInteger(value) && value > 0) return value;
-    ctx.ui.notify(`${title} must be a positive integer. Press escape to cancel.`, "error");
-  }
-}
-
-async function promptNonNegativeNumber(ctx: ExtensionCommandContext, title: string, current?: number): Promise<number | undefined> {
-  while (true) {
-    const raw = await ctx.ui.input(title, current === undefined ? "" : String(current));
-    if (raw === undefined) return undefined;
-    const value = Number(raw);
-    if (Number.isFinite(value) && value >= 0) return value;
-    ctx.ui.notify(`${title} must be a non-negative number. Press escape to cancel.`, "error");
-  }
 }
 
 function resolveExportPath(outputPath: string): string {

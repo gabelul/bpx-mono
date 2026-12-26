@@ -150,8 +150,7 @@ describe("Endpoint Manager remote coordinator editor", () => {
     expect(savedProfile).toBeUndefined();
     expect(overlay.render(110).join("\n")).toContain("queue.coordinator.url must be a valid URL");
 
-    // Non-loopback HTTP is rejected.
-    overlay.handleInput("j");
+    // Focus jumped to the invalid URL field; fix it to non-loopback HTTP and fill the rest.
     overlay.handleInput("\r");
     overlay.handleInput("http://coordinator.example:8443");
     overlay.handleInput("\r");

@@ -188,10 +188,11 @@ describe("Endpoint Manager provider fallback editor", () => {
       const overlay = makeOverlay(editableProfile({ fallback: { enabled: true, targets } }), () => undefined);
       openFallbackSubview(overlay);
       const lines = overlay.render(110);
-      expect(lines.length).toBeLessThanOrEqual(20);
+      expect(lines.length).toBeLessThanOrEqual(17);
       const view = lines.join("\n");
       expect(view).toContain("→ Enabled");
-      expect(view).toContain("rows 1-10 of 18");
+      expect(view).toContain("1-7 of 18");
+      expect(view).toContain("esc back");
     } finally {
       if (descriptor) Object.defineProperty(process.stdout, "rows", descriptor);
       else delete (process.stdout as { rows?: number }).rows;

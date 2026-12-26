@@ -221,8 +221,12 @@ export interface EndpointDraft {
 export interface EndpointManagerData {
   config: ManagedConfig;
   cache?: DiscoveryCache;
+  /** Parsed models.custom.json (ui-only override metadata); malformed file is surfaced as undefined. */
+  custom?: ModelsConfig;
   doctor: DoctorReport;
   runtimeApis: string[];
+  /** Provider ids already known to Pi (built-in + custom), used to avoid auto-suggested id collisions. */
+  knownProviderIds?: string[];
 }
 
 export interface EndpointSaveResult {
@@ -237,8 +241,13 @@ export interface EndpointManagerOperations {
   refresh(profileId: string | undefined, signal: AbortSignal): Promise<EndpointManagerData>;
   deleteProfile(profileId: string): Promise<EndpointManagerData>;
   cloneProfile(profileId: string): Promise<EndpointManagerData>;
-  saveModelChanges(profileId: string, changes: { policy: ModelPolicy; sources: Record<string, string> }): Promise<EndpointManagerData>;
-  editModelFields(profileId: string, modelId: string): Promise<EndpointManagerData>;
+  saveModelChanges(profileId: string, changes: {
+    policy: ModelPolicy;
+    sources: Record<string, string>;
+    overrideChanges?: Record<string, Partial<ModelConfig> | null>;
+    overridePrevious?: Record<string, Partial<ModelConfig> | null>;
+    apiChanges?: Record<string, string | null>;
+  }): Promise<EndpointManagerData>;
   editCustomOverrides(): Promise<EndpointManagerData>;
   sendTestMessage(profileId: string, modelId: string, signal: AbortSignal): Promise<TestMessageResult | undefined>;
   probeReasoning(profileId: string, modelId: string | undefined, signal: AbortSignal): Promise<EndpointManagerData>;

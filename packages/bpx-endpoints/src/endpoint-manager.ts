@@ -4,7 +4,7 @@ import { normalizeFallbackConfig, normalizeProfile } from "./config.js";
 import { effectiveEndpointQueueConfig, queueTransportDiagnostic, queueTransportMode } from "./queue-config.js";
 import { REQUEST_LIMIT_DEFAULTS, normalizeRequestLimitsConfig } from "./request-limits.js";
 import { normalizeRetryConfig, resolveEndpointRetryConfig } from "./retry-config.js";
-import { ModelManagerOverlay, boxBottom, boxTop, frameLine, plainOverlayTheme, type ModelOverlayChanges, type ModelOverlayState, type OverlayTheme } from "./tui.js";
+import { ModelManagerOverlay, boxBottom, boxTop, frameLine, overlayHeightBudget, plainOverlayTheme, type ModelOverlayChanges, type ModelOverlayState, type OverlayTheme } from "./tui.js";
 import type { SchedulerStatus } from "./scheduler/protocol.js";
 import type {
   EndpointDiscoveryResult,
@@ -18,16 +18,16 @@ import type {
 
 type SessionView = "list" | "form" | "models" | "completion";
 type FormMode = "add" | "edit";
-type FormSubView = "fields" | "protocol" | "auth" | "discovery" | "queue" | "queueStrategy" | "coordinator" | "limits" | "retry" | "fallback";
-type FormField = "name" | "id" | "api" | "baseUrl" | "auth" | "discovery" | "modelsPath" | "modelsUrl" | "probe" | "reasoningProbe" | "reasoningEfforts" | "modelIds" | "headers" | "queue" | "limits" | "retry" | "fallback" | "enabled";
+type FormSubView = "fields" | "preset" | "protocol" | "auth" | "discovery" | "discovered" | "queue" | "queueStrategy" | "coordinator" | "limits" | "retry" | "fallback";
+type FormField = "preset" | "name" | "id" | "api" | "baseUrl" | "auth" | "discovery" | "discovered" | "modelsPath" | "modelsUrl" | "probe" | "reasoningProbe" | "reasoningEfforts" | "modelIds" | "headers" | "queue" | "limits" | "retry" | "fallback" | "enabled";
 type QueueField = "enabled" | "maxConcurrent" | "maxQueueSize" | "queueTimeoutMs" | "strategy" | "concurrencyGroup" | "retryOnBusy" | "maxRetries" | "retryDelayMs" | "coordinator";
 type CoordinatorField = "mode" | "url" | "routeId" | "token" | "caFile";
 type RequestLimitsField = "enabled" | "maxBodyMiB" | "warningPercent" | "autoCompactPercent" | "targetPercent" | "autoCompact" | "maxCompactionAttempts" | "showNotifications";
 type RetryField = "enabled" | "maxRetries" | "baseDelayMs";
 
 const FORM_SECTIONS: Array<{ title: string; fields: FormField[] }> = [
-  { title: "Connection", fields: ["name", "id", "api", "baseUrl", "auth", "headers"] },
-  { title: "Models & Discovery", fields: ["discovery", "modelsPath", "modelsUrl", "probe", "reasoningProbe", "reasoningEfforts", "modelIds"] },
+  { title: "Connection", fields: ["preset", "name", "id", "api", "baseUrl", "auth", "headers"] },
+  { title: "Models & Discovery", fields: ["discovery", "discovered", "modelsPath", "modelsUrl", "probe", "reasoningProbe", "reasoningEfforts", "modelIds"] },
   { title: "Request Handling", fields: ["queue", "limits", "retry", "fallback"] },
   { title: "Status", fields: ["enabled"] },
 ];
@@ -40,6 +40,43 @@ const RETRY_FIELDS: RetryField[] = ["enabled", "maxRetries", "baseDelayMs"];
 const QUEUE_STRATEGIES = ["fifo", "round-robin"] as const;
 const AUTH_MODES: EndpointAuthMode[] = ["none", "environment", "literal", "command"];
 const MAX_FALLBACK_TARGETS = 16;
+
+interface EndpointPreset {
+  label: string;
+  name: string;
+  api: string;
+  baseUrl: string;
+  authMode: EndpointAuthMode;
+  authValue: string;
+  discoveryMode: "endpoint" | "manual";
+  modelsPath: string;
+  note?: string;
+}
+
+const ENDPOINT_PRESETS: EndpointPreset[] = [
+  { label: "OpenAI", name: "OpenAI", api: "openai-completions", baseUrl: "https://api.openai.com/v1", authMode: "environment", authValue: "OPENAI_API_KEY", discoveryMode: "endpoint", modelsPath: "/models" },
+  { label: "OpenRouter", name: "OpenRouter", api: "openai-completions", baseUrl: "https://openrouter.ai/api/v1", authMode: "environment", authValue: "OPENROUTER_API_KEY", discoveryMode: "endpoint", modelsPath: "/models" },
+  { label: "Ollama", name: "Ollama", api: "openai-completions", baseUrl: "http://localhost:11434/v1", authMode: "none", authValue: "", discoveryMode: "endpoint", modelsPath: "/models" },
+  { label: "LM Studio", name: "LM Studio", api: "openai-completions", baseUrl: "http://localhost:1234/v1", authMode: "none", authValue: "", discoveryMode: "endpoint", modelsPath: "/models" },
+  { label: "Anthropic", name: "Anthropic", api: "anthropic-messages", baseUrl: "https://api.anthropic.com", authMode: "environment", authValue: "ANTHROPIC_API_KEY", discoveryMode: "manual", modelsPath: "/v1/models", note: "Anthropic uses manual model IDs; generic discovery sends Bearer auth, not x-api-key/version headers" },
+];
+
+const BUILTIN_PROVIDER_IDS = [
+  "openai",
+  "anthropic",
+  "openrouter",
+  "google",
+  "google-vertex",
+  "azure-openai",
+  "amazon-bedrock",
+  "mistral",
+  "groq",
+  "xai",
+  "deepseek",
+  "ollama",
+  "lmstudio",
+  "lm-studio",
+];
 
 interface CompletionState {
   profileId: string;
@@ -178,8 +215,18 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   private optionSelected = 0;
   private draft: EndpointDraft;
   private input = new Input();
-  private tokenInput = new Input();
+  private secretInput = new Input();
   private editingField: FormField | undefined;
+  private authEditBackup: { mode: EndpointAuthMode; value: string } | undefined;
+  private appliedPreset: string | undefined;
+  private presetProtocolPending = false;
+  private presetConfirmIndex: number | undefined;
+  private idAuto = false;
+  private formInitialFingerprint = "";
+  private discardConfirm = false;
+  private discoveredSelected = 0;
+  private discoveredChecked = new Set<string>();
+  private helpReturn: { view: SessionView; formSubView: FormSubView } | undefined;
   private notice: { type: "info" | "warning" | "error"; message: string } | undefined;
   private connectionResult: EndpointDiscoveryResult | undefined;
   private connectionFingerprint: string | undefined;
@@ -229,22 +276,24 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   set focused(value: boolean) {
     this._focused = value;
     this.input.focused = value && (
-      this.editingField !== undefined ||
+      (this.editingField !== undefined && !this.isSecretAuthEditing()) ||
       this.queueEditingField !== undefined ||
       this.limitsEditingField !== undefined ||
       this.retryEditingField !== undefined ||
       this.fallbackEditingIndex !== undefined ||
       (this.coordinatorEditingField !== undefined && this.coordinatorEditingField !== "token")
     );
-    this.tokenInput.focused = value && this.coordinatorEditingField === "token";
+    this.secretInput.focused = value && (this.coordinatorEditingField === "token" || this.isSecretAuthEditing());
   }
 
   render(width: number): string[] {
+    if (this.helpReturn) return this.renderHelp(width);
     if (this.view === "form" && this.formSubView === "queue") return this.renderQueueForm(width);
     if (this.view === "form" && this.formSubView === "coordinator") return this.renderCoordinatorForm(width);
     if (this.view === "form" && this.formSubView === "limits") return this.renderLimitsForm(width);
     if (this.view === "form" && this.formSubView === "retry") return this.renderRetryForm(width);
     if (this.view === "form" && this.formSubView === "fallback") return this.renderFallbackForm(width);
+    if (this.view === "form" && this.formSubView === "discovered") return this.renderDiscoveredForm(width);
     if (this.view === "form") return this.renderForm(width);
     if (this.view === "models") return this.requireModelOverlay().render(width);
     if (this.view === "completion") return this.renderCompletion(width);
@@ -254,6 +303,16 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   handleInput(data: string): void {
     if (this.busyMessage) {
       if (matchesKey(data, Key.escape)) this.activeAbort?.abort();
+      return;
+    }
+    if (this.helpReturn) {
+      this.handleHelpInput(data);
+      this.options.tui.requestRender();
+      return;
+    }
+    if (this.view !== "models" && data === "?" && !this.isAnyTextEditing()) {
+      this.openHelp();
+      this.options.tui.requestRender();
       return;
     }
     if (this.view === "models") {
@@ -313,8 +372,17 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
         const primary = `${profile.name}${profile.enabled ? "" : " (off)"}`;
         const endpoint = compactEndpoint(profile.baseUrl);
         const queueDetail = this.queueDetailFor(profile.id);
-        const detail = `${profile.id} · ${profile.api} · ${endpoint} · ${cache ? `${Object.keys(cache.models).length} models` : "no cache"} · ${status}${queueDetail ? ` · ${queueDetail}` : ""}`;
-        lines.push(padLine(`${marker}${selected ? t.accent(primary) : primary}`, width));
+        const badges = this.profileBadges(profile);
+        const health = cache?.health;
+        const healthDetail = health?.lastError
+          ? ` · health failed${health.failureCount ? ` x${health.failureCount}` : ""}`
+          : health?.failureCount
+            ? ` · health ${health.failureCount} failed`
+            : "";
+        const issueDetail = issue ? ` · ${issue.code}` : "";
+        const detail = `${profile.id} · ${profile.api} · ${endpoint} · ${cache ? `${Object.keys(cache.models).length} models` : "no cache"} · ${status}${issueDetail}${healthDetail}${queueDetail ? ` · ${queueDetail}` : ""}`;
+        const primaryLine = `${marker}${selected ? t.accent(primary) : primary}${badges.length > 0 ? `  ${t.dim(badges.join(" · "))}` : ""}`;
+        lines.push(padLine(primaryLine, width));
         lines.push(padLine(`    ${t.muted(detail)}`, width));
         if (selected) selectedRowLine = lines.length - 2;
       }
@@ -331,63 +399,154 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     ];
   }
 
+  private profileBadges(profile: EndpointProfile): string[] {
+    const badges: string[] = [];
+    if (profile.queue) {
+      badges.push(profile.queue.enabled ? "Queue" : "Queue off");
+      if (profile.queue.coordinator) badges.push("Coordinator remote");
+    }
+    if (profile.retry !== undefined) {
+      const retry = resolveEndpointRetryConfig(profile);
+      badges.push(retry.enabled ? `Retry ${retry.maxRetries}` : "Retry off");
+    }
+    if (profile.fallback !== undefined) {
+      const count = profile.fallback.targets.length;
+      badges.push(profile.fallback.enabled ? `Fallback ${count}` : `Fallback off${count > 0 ? ` (${count})` : ""}`);
+    }
+    return badges;
+  }
+
+  private formTitleLine(title: string, width: number): string {
+    const t = this.theme();
+    const hint = this.isFormDirty() ? t.warning("● unsaved changes") : "";
+    return padLine(titleWithHint(t.accent(t.bold(title)), hint, Math.max(20, width - 4)), width);
+  }
+
   private renderForm(width: number): string[] {
+    if (this.formSubView !== "fields") return this.renderOptions(width);
     const t = this.theme();
     const inner = Math.max(20, width - 4);
     const title = this.formMode === "add" ? "Add Endpoint" : `Edit Endpoint · ${this.draft.originalId}`;
-    const lines = [padLine(t.accent(t.bold(title)), width), padLine(t.muted("Choose the Pi API protocol explicitly. The extension never infers it from the URL."), width), padLine("", width)];
-
-    if (this.formSubView !== "fields") return this.renderOptions(width);
-
+    const budget = overlayHeightBudget();
     const visibleFields = this.visibleFormFields();
     this.formSelected = clampIndex(this.formSelected, visibleFields.length);
-    const maxFieldRows = Math.max(4, (process.stdout.rows || 40) - 15);
-    const { start, end } = visibleWindow(visibleFields.length, this.formSelected, maxFieldRows);
-    let selectedFieldLine = -1;
-    let selectedDescLine = -1;
-    let lastSection = "";
-    for (let index = start; index < end; index += 1) {
-      const field = visibleFields[index]!;
-      const section = sectionTitleForField(field);
-      if (section !== lastSection) {
-        lines.push(padLine(t.muted(t.bold(section)), width));
-        lastSection = section;
+    const build = (maxFieldRows: number): { lines: string[]; selectedFieldLine: number; selectedDescLine: number } => {
+      const lines: string[] = [
+        this.formTitleLine(title, width),
+        padLine(t.muted("Choose the Pi API protocol explicitly. The extension never infers it from the URL."), width),
+        padLine("", width),
+      ];
+      const { start, end } = visibleWindow(visibleFields.length, this.formSelected, maxFieldRows);
+      let selectedFieldLine = -1;
+      let selectedDescLine = -1;
+      let lastSection = "";
+      for (let index = start; index < end; index += 1) {
+        const field = visibleFields[index]!;
+        const section = sectionTitleForField(field);
+        if (section !== lastSection) {
+          lines.push(padLine(t.muted(t.bold(section)), width));
+          lastSection = section;
+        }
+        const selected = index === this.formSelected;
+        const marker = selected ? t.accent("→ ") : "  ";
+        const label = fitCell(fieldLabel(field), 21);
+        let value: string;
+        if (selected && this.editingField === field) {
+          if (field === "auth" && isSecretAuthMode(this.draft.authMode)) {
+            this.secretInput.focused = this.focused;
+            const typed = this.secretInput.getValue().length;
+            value = typed > 0 ? "•".repeat(typed) : this.draft.authValue ? "(blank keeps stored key)" : "(type value)";
+          } else {
+            this.input.focused = this.focused;
+            value = this.input.render(Math.max(10, inner - 28))[0] ?? "";
+          }
+        } else {
+          value = this.displayFieldValue(field);
+        }
+        let suffix = "";
+        if (field === "id" && !(selected && this.editingField === field)) {
+          const id = this.draft.id.trim();
+          if (!id) suffix = t.error("  required");
+          else if (this.idCollision()) suffix = t.warning("  already in use");
+          else suffix = t.success("  available");
+        }
+        lines.push(padLine(`${marker}${selected ? t.accent(label) : label}${value}${suffix}`, width));
+        if (selected) {
+          selectedFieldLine = lines.length - 1;
+          lines.push(padLine(`    ${t.dim(fieldDescription(field))}`, width));
+          selectedDescLine = lines.length - 1;
+        }
       }
-      const selected = index === this.formSelected;
-      const marker = selected ? t.accent("→ ") : "  ";
-      const label = fitCell(fieldLabel(field), 21);
-      let value: string;
-      if (selected && this.editingField === field) {
-        this.input.focused = this.focused;
-        value = this.input.render(Math.max(10, inner - 26))[0] ?? "";
+      if (start > 0 || end < visibleFields.length) {
+        lines.push(padLine(t.dim(`${start > 0 ? "↑" : " "} ${start + 1}-${end} of ${visibleFields.length} fields ${end < visibleFields.length ? "↓" : " "}`), width));
+      }
+      lines.push(padLine("", width));
+      if (this.busyMessage) lines.push(padLine(t.warning(`${this.busyMessage} · esc cancel`), width));
+      else if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
+      else if (this.discardConfirm) lines.push(padLine(t.warning("Unsaved changes — esc again to discard, ctrl+s to save."), width));
+      else if (this.presetProtocolPending) lines.push(padLine(t.warning("Confirm the preset API protocol before testing or saving."), width));
+      else if (this.connectionResult && this.connectionFingerprint === this.currentConnectionFingerprint()) {
+        const count = this.connectionResult.models.length;
+        lines.push(padLine(t.success(`Connected · ${count} model${count === 1 ? "" : "s"} discovered · open Discovered models to choose include-only`), width));
       } else {
-        value = this.displayFieldValue(field);
+        lines.push(padLine(t.muted(this.draft.discoveryMode === "manual" ? "Manual discovery will be validated on save." : "Connection not tested."), width));
       }
-      lines.push(padLine(`${marker}${selected ? t.accent(label) : label}${value}`, width));
-      if (selected) {
-        selectedFieldLine = lines.length - 1;
-        lines.push(padLine(`    ${t.dim(fieldDescription(field))}`, width));
-        selectedDescLine = lines.length - 1;
-      }
+      lines.push(padLine(t.dim(this.editingField ? "enter apply · esc cancel edit" : "esc back · enter edit · ctrl+t test · ctrl+s save · ? help"), width));
+      return { lines, selectedFieldLine, selectedDescLine };
+    };
+    let maxFieldRows = Math.max(1, budget - 6);
+    let built = build(maxFieldRows);
+    while (maxFieldRows > 1 && built.lines.length + 2 > budget) {
+      maxFieldRows -= 1;
+      built = build(maxFieldRows);
     }
-    if (start > 0 || end < visibleFields.length) {
-      lines.push(padLine(t.dim(`${start > 0 ? "↑" : " "} ${start + 1}-${end} of ${visibleFields.length} fields ${end < visibleFields.length ? "↓" : " "}`), width));
-    }
-
-    lines.push(padLine("", width));
-    if (this.busyMessage) lines.push(padLine(t.warning(`${this.busyMessage} · esc cancel`), width));
-    else if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
-    else if (this.connectionResult && this.connectionFingerprint === this.currentConnectionFingerprint()) {
-      lines.push(padLine(t.success(`Connected · ${this.connectionResult.models.length} model${this.connectionResult.models.length === 1 ? "" : "s"} discovered`), width));
-    } else {
-      lines.push(padLine(t.muted(this.draft.discoveryMode === "manual" ? "Manual discovery will be validated on save." : "Connection not tested."), width));
-    }
-    lines.push(padLine(t.dim(this.editingField ? "enter apply · esc cancel edit" : "enter edit/select · ctrl+t test connection · ctrl+s save · esc back"), width));
     return [
       boxTop(width, t),
-      ...lines.map((line, lineIndex) => frameLine(line, width, t, lineIndex === selectedFieldLine || lineIndex === selectedDescLine ? t.selectionBg : t.panelBg)),
+      ...built.lines.map((line, lineIndex) => frameLine(line, width, t, lineIndex === built.selectedFieldLine || lineIndex === built.selectedDescLine ? t.selectionBg : t.panelBg)),
       boxBottom(width, t),
     ];
+  }
+
+  private windowFormRows(total: number, selected: number, fixedContent: number, hasDesc = true): { start: number; end: number; scrollLine: string; maxRows: number } {
+    const contentBudget = Math.max(3, overlayHeightBudget() - 2);
+    const withoutScroll = contentBudget - fixedContent - (hasDesc ? 1 : 0);
+    if (total <= Math.max(1, withoutScroll)) {
+      return { start: 0, end: total, scrollLine: "", maxRows: Math.max(1, withoutScroll) };
+    }
+    const maxRows = Math.max(1, withoutScroll - 1);
+    const { start, end } = visibleWindow(total, selected, maxRows);
+    const scrollLine = `${start > 0 ? "↑" : " "} ${start + 1}-${end} of ${total} ${end < total ? "↓" : " "}`;
+    return { start, end, scrollLine, maxRows };
+  }
+
+  private renderHelp(width: number): string[] {
+    const t = this.theme();
+    const inner = Math.max(20, width - 4);
+    const budget = overlayHeightBudget();
+    const sections: Array<[string, string[]]> = [
+      ["List", ["enter models", "a add", "e edit", "r refresh", "R refresh all", "t test", "y clone", "x delete", "o on/off", "c custom overrides", "? help", "esc close"]],
+      ["Form", ["↑↓ / j k move", "enter edit/select", "1 Connection", "2 Models & Discovery", "3 Request Handling", "4 Status", "ctrl+t test connection", "ctrl+s save", "esc back (esc twice discards unsaved)", "? help"]],
+      ["Subviews", ["queue / limits / retry / fallback / coordinator / discovered", "enter edit/toggle/select", "a add · x remove · K/J move (fallback)", "space toggle · i apply include-only (discovered)", "ctrl+s save", "esc back"]],
+      ["Model Manager", ["type search", "ctrl+f filter presets", "ctrl+g mark", "ctrl+b batch", "ctrl+e fields", "tab source", "ctrl+s save", "? help"]],
+    ];
+    const lines: string[] = [
+      this.formTitleLine("Help · Endpoint Manager", width),
+      padLine("", width),
+    ];
+    for (const [heading, hints] of sections) {
+      lines.push(padLine(t.accent(t.bold(heading)), width));
+      for (const hintLine of flowHintsLocal(hints, inner)) lines.push(padLine(t.dim(hintLine), width));
+    }
+    lines.push(padLine("", width));
+    lines.push(padLine(t.dim("esc / ? / enter close"), width));
+    if (lines.length + 2 > budget) {
+      // Keep the footer visible on short terminals even when help wraps heavily.
+      const keep = Math.max(4, budget - 2);
+      const clipped = lines.slice(0, keep);
+      clipped[clipped.length - 1] = padLine(t.dim("… narrow terminal · widen for full help · esc closes"), width);
+      return [boxTop(width, t), ...clipped.map((line) => frameLine(line, width, t)), boxBottom(width, t)];
+    }
+    return [boxTop(width, t), ...lines.map((line) => frameLine(line, width, t)), boxBottom(width, t)];
   }
 
   private renderOptions(width: number): string[] {
@@ -404,12 +563,141 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
       if (selected) selectedOptionLine = lines.length - 1;
     }
     lines.push(padLine("", width));
+    if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
     lines.push(padLine(t.dim("enter select · esc back"), width));
     return [
       boxTop(width, t),
       ...lines.map((line, lineIndex) => frameLine(line, width, t, lineIndex === selectedOptionLine ? t.selectionBg : t.panelBg)),
       boxBottom(width, t),
     ];
+  }
+
+  private renderDiscoveredForm(width: number): string[] {
+    const t = this.theme();
+    const inner = Math.max(20, width - 4);
+    const result = this.connectionResult;
+    if (!result || this.connectionFingerprint !== this.currentConnectionFingerprint()) {
+      this.formSubView = "fields";
+      return this.renderForm(width);
+    }
+    const ids = result.models.map((model) => model.id);
+    this.discoveredSelected = Math.max(0, Math.min(this.discoveredSelected, Math.max(0, ids.length - 1)));
+    const budget = overlayHeightBudget();
+    const contentBudget = Math.max(4, budget - 2);
+    const fixedContent = 6; // title, subtitle, blank, blank before status, status, hint
+    let maxRows = Math.max(1, contentBudget - fixedContent);
+    let start = 0;
+    let end = ids.length;
+    let scrollLine = "";
+    if (ids.length > maxRows) {
+      maxRows = Math.max(1, maxRows - 1);
+      const window = visibleWindow(ids.length, this.discoveredSelected, maxRows);
+      start = window.start;
+      end = window.end;
+      scrollLine = `${start > 0 ? "↑" : " "} ${start + 1}-${end} of ${ids.length} models ${end < ids.length ? "↓" : " "}`;
+    }
+    const lines: string[] = [
+      this.formTitleLine(`Discovered Models · ${this.draft.originalId ?? this.draft.id}`, width),
+      padLine(t.muted("space/enter toggle · a all · n none · i apply include-only · esc back"), width),
+      padLine("", width),
+    ];
+    let selectedLine = -1;
+    for (let index = start; index < end; index += 1) {
+      const id = ids[index]!;
+      const selected = index === this.discoveredSelected;
+      const checked = this.discoveredChecked.has(id);
+      const marker = selected ? t.accent("→ ") : "  ";
+      const box = checked ? t.success("[x] ") : t.dim("[ ] ");
+      lines.push(padLine(`${marker}${box}${selected ? t.accent(id) : id}`, width));
+      if (selected) selectedLine = lines.length - 1;
+    }
+    if (ids.length === 0) lines.push(padLine(t.muted("No models were returned by discovery."), width));
+    if (scrollLine) lines.push(padLine(t.muted(`  ${scrollLine}`), width));
+    lines.push(padLine("", width));
+    if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
+    else {
+      const existingInclude = this.draft.modelPolicy?.mode === "includeOnly" ? this.draft.modelPolicy.include ?? [] : [];
+      const absentPreserved = existingInclude.filter((id) => !ids.includes(id));
+      lines.push(padLine(t.muted(`${this.discoveredChecked.size}/${ids.length} discovered selected${absentPreserved.length > 0 ? ` · ${absentPreserved.length} previously selected absent id(s) will be preserved` : ""}`), width));
+    }
+    lines.push(padLine(t.dim("space/enter toggle · a all · n none · i apply include-only · esc back"), width));
+    return [
+      boxTop(width, t),
+      ...lines.map((line, lineIndex) => frameLine(line, width, t, lineIndex === selectedLine ? t.selectionBg : t.panelBg)),
+      boxBottom(width, t),
+    ];
+  }
+
+  private openDiscoveredPreview(): void {
+    const result = this.connectionResult;
+    if (!result || this.connectionFingerprint !== this.currentConnectionFingerprint()) return;
+    const ids = result.models.map((model) => model.id);
+    const checked = new Set<string>();
+    const policy = this.draft.modelPolicy;
+    if (policy?.mode === "includeOnly") {
+      for (const id of policy.include ?? []) if (ids.includes(id)) checked.add(id);
+    } else {
+      const excluded = new Set(policy?.mode === "includeAll" ? policy.exclude ?? [] : []);
+      for (const id of ids) if (!excluded.has(id)) checked.add(id);
+    }
+    this.discoveredChecked = checked;
+    this.discoveredSelected = 0;
+    this.formSubView = "discovered";
+    this.notice = undefined;
+  }
+
+  private handleDiscoveredInput(data: string): void {
+    this.notice = undefined;
+    const result = this.connectionResult;
+    if (!result || this.connectionFingerprint !== this.currentConnectionFingerprint()) {
+      this.formSubView = "fields";
+      return;
+    }
+    const ids = result.models.map((model) => model.id);
+    if (data === "?") return this.openHelp();
+    if (matchesKey(data, Key.escape)) {
+      this.formSubView = "fields";
+      return;
+    }
+    this.discoveredSelected = Math.max(0, Math.min(this.discoveredSelected, Math.max(0, ids.length - 1)));
+    if (isUp(data)) {
+      this.discoveredSelected = Math.max(0, this.discoveredSelected - 1);
+      return;
+    }
+    if (isDown(data)) {
+      this.discoveredSelected = Math.min(Math.max(0, ids.length - 1), this.discoveredSelected + 1);
+      return;
+    }
+    if (data === "a") {
+      for (const id of ids) this.discoveredChecked.add(id);
+      return;
+    }
+    if (data === "n") {
+      this.discoveredChecked.clear();
+      return;
+    }
+    if (data === "i") {
+      if (this.discoveredChecked.size === 0) {
+        this.notice = { type: "error", message: "Select at least one model before applying include-only." };
+        return;
+      }
+      const previousInclude = this.draft.modelPolicy?.mode === "includeOnly" ? this.draft.modelPolicy.include ?? [] : [];
+      const preservedAbsent = previousInclude.filter((id) => !ids.includes(id));
+      const selected = ids.filter((id) => this.discoveredChecked.has(id));
+      const include = [...new Set([...selected, ...preservedAbsent])].sort();
+      this.draft.modelPolicy = { mode: "includeOnly", include, exclude: [] };
+      this.notice = {
+        type: "info",
+        message: `Applied include-only for ${selected.length} discovered model${selected.length === 1 ? "" : "s"}${preservedAbsent.length > 0 ? ` · kept ${preservedAbsent.length} previously selected absent id(s)` : ""}.`,
+      };
+      this.formSubView = "fields";
+      return;
+    }
+    if ((data === " " || isConfirm(data)) && ids[this.discoveredSelected]) {
+      const id = ids[this.discoveredSelected]!;
+      if (this.discoveredChecked.has(id)) this.discoveredChecked.delete(id);
+      else this.discoveredChecked.add(id);
+    }
   }
 
   private renderCompletion(width: number): string[] {
@@ -464,11 +752,33 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     if (this.formSubView === "limits") return this.handleLimitsInput(data);
     if (this.formSubView === "retry") return this.handleRetryInput(data);
     if (this.formSubView === "fallback") return this.handleFallbackInput(data);
+    if (this.formSubView === "discovered") return this.handleDiscoveredInput(data);
     if (this.editingField) return this.handleFieldEditInput(data);
     if (this.formSubView !== "fields") return this.handleFormOptionInput(data);
-    if (matchesKey(data, Key.escape)) return this.returnToList();
-    if (matchesKey(data, Key.ctrl("s"))) return this.saveDraft();
-    if (matchesKey(data, Key.ctrl("t"))) return this.testDraftConnection();
+    const wasDiscardConfirm = this.discardConfirm;
+    this.discardConfirm = false;
+    if (matchesKey(data, Key.escape)) {
+      if (this.isFormDirty() && !wasDiscardConfirm) {
+        this.discardConfirm = true;
+        return;
+      }
+      return this.returnToList();
+    }
+    if (matchesKey(data, Key.ctrl("s"))) {
+      if (this.presetProtocolPending) return this.requireProtocolConfirmation();
+      return this.saveDraft();
+    }
+    if (matchesKey(data, Key.ctrl("t"))) {
+      if (this.presetProtocolPending) return this.requireProtocolConfirmation();
+      return this.testDraftConnection();
+    }
+    if (/^[1-4]$/.test(data)) {
+      const section = FORM_SECTIONS[Number(data) - 1];
+      const fields = this.visibleFormFields();
+      const index = section ? fields.findIndex((field) => section.fields.includes(field)) : -1;
+      if (index >= 0) this.formSelected = index;
+      return;
+    }
     const fields = this.visibleFormFields();
     this.formSelected = clampIndex(this.formSelected, fields.length);
     if (isUp(data)) this.formSelected = Math.max(0, this.formSelected - 1);
@@ -477,34 +787,57 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     else if (isConfirm(data)) this.activateFormField(fields[this.formSelected]!);
   }
 
+  private requireProtocolConfirmation(): void {
+    this.notice = { type: "warning", message: "Confirm the preset's API protocol before testing or saving." };
+    const runtimeIndex = this.draft.api ? this.data.runtimeApis.indexOf(this.draft.api) : -1;
+    this.openOptions("protocol", runtimeIndex >= 0 ? runtimeIndex : 0);
+  }
+
   private handleFieldEditInput(data: string): void {
+    const secret = this.isSecretAuthEditing();
+    const activeInput = secret ? this.secretInput : this.input;
     if (matchesKey(data, Key.escape)) {
+      if (this.editingField === "auth" && this.authEditBackup) {
+        this.draft.authMode = this.authEditBackup.mode;
+        this.draft.authValue = this.authEditBackup.value;
+        this.authEditBackup = undefined;
+      }
       this.editingField = undefined;
       this.input.setValue("");
+      this.secretInput = new Input();
       return;
     }
     if (isConfirm(data)) {
       const field = this.editingField;
       if (!field) throw new Error("No form field is being edited");
-      this.applyEditedValue(field, this.input.getValue());
+      if (field === "auth") {
+        if (!this.applyAuthEdit(activeInput.getValue())) return;
+      } else {
+        this.applyEditedValue(field, activeInput.getValue());
+      }
       this.editingField = undefined;
       this.input.setValue("");
+      this.secretInput = new Input();
       return;
     }
-    this.input.handleInput(data);
-    this.markConnectionStale(this.editingField);
+    activeInput.handleInput(data);
   }
 
   private handleFormOptionInput(data: string): void {
     const rows = this.formOptionRows();
     this.optionSelected = clampIndex(this.optionSelected, rows.length);
     if (matchesKey(data, Key.escape)) {
+      this.presetConfirmIndex = undefined;
       this.formSubView = this.formSubView === "queueStrategy" ? "queue" : "fields";
       return;
     }
-    if (isUp(data)) this.optionSelected = Math.max(0, this.optionSelected - 1);
-    else if (isDown(data)) this.optionSelected = Math.min(rows.length - 1, this.optionSelected + 1);
-    else if (isConfirm(data)) this.applyFormOption();
+    if (isUp(data)) {
+      this.presetConfirmIndex = undefined;
+      this.optionSelected = Math.max(0, this.optionSelected - 1);
+    } else if (isDown(data)) {
+      this.presetConfirmIndex = undefined;
+      this.optionSelected = Math.min(rows.length - 1, this.optionSelected + 1);
+    } else if (isConfirm(data)) this.applyFormOption();
   }
 
   private handleCompletionInput(data: string): void {
@@ -530,11 +863,22 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.fallbackSelected = 0;
     this.coordinatorEditingField = undefined;
     this.coordinatorSelected = 0;
-    this.tokenInput = new Input();
+    this.secretInput = new Input();
     this.draft = newEndpointDraft(this.data.config);
     this.connectionResult = undefined;
     this.connectionFingerprint = undefined;
     this.notice = undefined;
+    this.appliedPreset = undefined;
+    this.presetProtocolPending = false;
+    this.presetConfirmIndex = undefined;
+    this.idAuto = true;
+    this.authEditBackup = undefined;
+    this.discardConfirm = false;
+    this.discoveredChecked = new Set();
+    this.discoveredSelected = 0;
+    this.helpReturn = undefined;
+    this.updateSuggestedEndpointId();
+    this.formInitialFingerprint = JSON.stringify(this.draft);
   }
 
   private beginEdit(profile: EndpointProfile): void {
@@ -552,11 +896,21 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.fallbackSelected = 0;
     this.coordinatorEditingField = undefined;
     this.coordinatorSelected = 0;
-    this.tokenInput = new Input();
+    this.secretInput = new Input();
     this.draft = endpointDraftFromProfile(profile);
     this.connectionResult = undefined;
     this.connectionFingerprint = undefined;
     this.notice = undefined;
+    this.appliedPreset = undefined;
+    this.presetProtocolPending = false;
+    this.presetConfirmIndex = undefined;
+    this.idAuto = false;
+    this.authEditBackup = undefined;
+    this.discardConfirm = false;
+    this.discoveredChecked = new Set();
+    this.discoveredSelected = 0;
+    this.helpReturn = undefined;
+    this.formInitialFingerprint = JSON.stringify(this.draft);
   }
 
   private returnToList(): void {
@@ -568,22 +922,32 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.retryEditingField = undefined;
     this.fallbackEditingIndex = undefined;
     this.coordinatorEditingField = undefined;
-    this.tokenInput = new Input();
+    this.secretInput = new Input();
     this.modelOverlay = undefined;
     this.completion = undefined;
     this.notice = undefined;
+    this.discardConfirm = false;
+    this.authEditBackup = undefined;
+    this.helpReturn = undefined;
   }
 
   private activateFormField(field: FormField): void {
+    if (field === "preset") {
+      return this.openOptions("preset", 0);
+    }
+    if (field === "discovered") {
+      if (this.hasValidConnectionResult()) this.openDiscoveredPreview();
+      else this.testDraftConnection();
+      return;
+    }
     if (field === "api") {
       const runtimeIndex = this.draft.api ? this.data.runtimeApis.indexOf(this.draft.api) : -1;
       return this.openOptions("protocol", runtimeIndex >= 0 ? runtimeIndex : this.draft.api ? this.data.runtimeApis.length : 0);
     }
     if (field === "auth") {
       if (this.draft.authMode !== "none" && !this.draft.authValue) {
-        this.editingField = "auth";
-        this.input.setValue("");
-        this.input.focused = this.focused;
+        this.authEditBackup = { mode: this.draft.authMode, value: this.draft.authValue };
+        this.beginAuthEdit();
         return;
       }
       return this.openOptions("auth", AUTH_MODES.indexOf(this.draft.authMode));
@@ -640,14 +1004,20 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   }
 
   private applyFormOption(): void {
+    if (this.formSubView === "preset") {
+      this.applyEndpointPreset(this.optionSelected);
+      return;
+    }
     if (this.formSubView === "protocol") {
       const options = [...this.data.runtimeApis, "custom…"];
       const selected = options[this.optionSelected];
       if (!selected) return;
+      this.presetProtocolPending = false;
       if (selected === "custom…") {
         this.formSubView = "fields";
         this.editingField = "api";
         this.input.setValue(this.draft.api && !this.data.runtimeApis.includes(this.draft.api) ? this.draft.api : "");
+        this.input.handleInput("\x1b[F");
         return;
       }
       this.draft.api = selected;
@@ -655,19 +1025,22 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     } else if (this.formSubView === "auth") {
       const mode = AUTH_MODES[this.optionSelected];
       if (!mode) return;
-      this.draft.authMode = mode;
+      const previousMode = this.draft.authMode;
+      const previousValue = this.draft.authValue;
       if (mode === "none") {
+        this.draft.authMode = "none";
         this.draft.authValue = "";
-      } else {
-        this.draft.authValue = "";
-        this.formSubView = "fields";
-        this.editingField = "auth";
-        this.input.setValue("");
-        this.input.focused = this.focused;
+        this.authEditBackup = undefined;
         this.markConnectionStale("auth");
+        this.formSubView = "fields";
         return;
       }
-      this.markConnectionStale("auth");
+      this.authEditBackup = { mode: previousMode, value: previousValue };
+      this.draft.authMode = mode;
+      if (mode !== previousMode) this.draft.authValue = "";
+      this.formSubView = "fields";
+      this.beginAuthEdit();
+      return;
     } else if (this.formSubView === "queueStrategy") {
       this.draft.queueStrategy = QUEUE_STRATEGIES[this.optionSelected] ?? "fifo";
       this.draft.queueConfigured = true;
@@ -680,12 +1053,163 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.formSubView = "fields";
   }
 
+  private applyEndpointPreset(index: number): void {
+    const preset = index > 0 ? ENDPOINT_PRESETS[index - 1] : undefined;
+    if (!preset) {
+      this.appliedPreset = undefined;
+      this.presetProtocolPending = false;
+      this.presetConfirmIndex = undefined;
+      this.formSubView = "fields";
+      this.notice = { type: "info", message: "Preset cleared; current fields kept." };
+      return;
+    }
+    if (this.hasMeaningfulConnectionDetails() && this.presetConfirmIndex !== index) {
+      this.presetConfirmIndex = index;
+      this.notice = { type: "warning", message: `Press enter again to replace current connection details (api/baseUrl/auth/headers) with ${preset.label}.` };
+      return;
+    }
+    this.presetConfirmIndex = undefined;
+    this.appliedPreset = preset.label;
+    this.draft.name = preset.name;
+    this.draft.api = preset.api;
+    this.draft.baseUrl = preset.baseUrl;
+    this.draft.authMode = preset.authMode;
+    this.draft.authValue = preset.authMode === "none" ? "" : preset.authValue;
+    this.draft.headersJson = "{}";
+    this.draft.discoveryMode = preset.discoveryMode;
+    this.draft.modelsPath = preset.modelsPath;
+    this.draft.modelsUrl = "";
+    this.draft.probe = false;
+    if (preset.discoveryMode === "manual") this.draft.modelIds = "";
+    this.markConnectionStale("api");
+    if (this.formMode === "add" && this.idAuto) this.updateSuggestedEndpointId();
+    this.presetProtocolPending = true;
+    const runtimeIndex = this.data.runtimeApis.indexOf(preset.api);
+    this.openOptions("protocol", runtimeIndex >= 0 ? runtimeIndex : this.data.runtimeApis.length);
+    this.notice = {
+      type: "info",
+      message: `${preset.label} preset filled — confirm the API protocol (${preset.api})${preset.note ? ` · ${preset.note}` : ""}.`,
+    };
+  }
+
+  private hasMeaningfulConnectionDetails(): boolean {
+    return (
+      this.draft.name.trim() !== "Endpoint" ||
+      this.draft.baseUrl.trim() !== "http://localhost:1234/v1" ||
+      this.draft.api !== undefined ||
+      this.draft.authMode !== "none" ||
+      this.draft.authValue.trim() !== "" ||
+      this.draft.headersJson.trim() !== "{}"
+    );
+  }
+
+  private updateSuggestedEndpointId(): void {
+    if (!this.idAuto || this.formMode !== "add") return;
+    let base = "";
+    const name = this.draft.name.trim();
+    if (name && name.toLowerCase() !== "endpoint") base = slugifyEndpointId(name);
+    if (!base) {
+      const url = this.draft.baseUrl.trim();
+      if (url && !/^[$!]/.test(url)) {
+        try {
+          base = slugifyEndpointId(new URL(url).hostname);
+        } catch {
+          base = "";
+        }
+      }
+    }
+    if (!base) base = "endpoint";
+    const reserved = new Set<string>([...BUILTIN_PROVIDER_IDS, ...(this.data.knownProviderIds ?? []), ...Object.keys(this.data.config.profiles)]);
+    let candidate = base;
+    if (reserved.has(candidate)) candidate = `${base}-endpoint`;
+    if (reserved.has(candidate)) {
+      let suffix = 2;
+      while (reserved.has(`${candidate}-${suffix}`)) suffix += 1;
+      candidate = `${candidate}-${suffix}`;
+    }
+    this.draft.id = candidate;
+  }
+
+  private idCollision(): boolean {
+    const id = this.draft.id.trim();
+    if (!id) return false;
+    const existing = this.data.config.profiles[id];
+    return Boolean(existing && id !== this.draft.originalId);
+  }
+
+  private beginAuthEdit(): void {
+    this.editingField = "auth";
+    if (isSecretAuthMode(this.draft.authMode)) {
+      this.secretInput = new Input();
+      this.secretInput.focused = this.focused;
+      return;
+    }
+    this.input.setValue(this.draft.authValue);
+    this.input.handleInput("\x1b[F");
+    this.input.focused = this.focused;
+  }
+
+  private applyAuthEdit(rawValue: string): boolean {
+    const trimmed = rawValue.trim();
+    if (!trimmed) {
+      if (!this.draft.authValue) {
+        this.notice = { type: "error", message: `Authentication ${this.draft.authMode} requires a value` };
+        return false;
+      }
+    } else {
+      this.draft.authValue = trimmed;
+    }
+    this.authEditBackup = undefined;
+    this.markConnectionStale("auth");
+    return true;
+  }
+
+  private isSecretAuthEditing(): boolean {
+    return this.editingField === "auth" && isSecretAuthMode(this.draft.authMode);
+  }
+
+  private isAnyTextEditing(): boolean {
+    return (
+      this.editingField !== undefined ||
+      this.queueEditingField !== undefined ||
+      this.limitsEditingField !== undefined ||
+      this.retryEditingField !== undefined ||
+      this.fallbackEditingIndex !== undefined ||
+      this.coordinatorEditingField !== undefined
+    );
+  }
+
+  private isFormDirty(): boolean {
+    return JSON.stringify(this.draft) !== this.formInitialFingerprint;
+  }
+
+  private hasValidConnectionResult(): boolean {
+    return Boolean(this.connectionResult && this.connectionFingerprint === this.currentConnectionFingerprint());
+  }
+
+  private openHelp(): void {
+    this.discardConfirm = false;
+    this.helpReturn = { view: this.view, formSubView: this.formSubView };
+  }
+
+  private handleHelpInput(data: string): void {
+    if (matchesKey(data, Key.escape) || data === "?" || data === "q" || isConfirm(data)) this.helpReturn = undefined;
+  }
+
   private applyEditedValue(field: FormField, value: string): void {
-    if (field === "name") this.draft.name = value;
-    else if (field === "id") this.draft.id = value;
-    else if (field === "api") this.draft.api = value;
-    else if (field === "baseUrl") this.draft.baseUrl = value;
-    else if (field === "modelsPath") this.draft.modelsPath = value;
+    if (field === "name") {
+      this.draft.name = value;
+      if (this.formMode === "add" && this.idAuto) this.updateSuggestedEndpointId();
+    } else if (field === "id") {
+      this.draft.id = value;
+      this.idAuto = false;
+    } else if (field === "api") {
+      this.draft.api = value;
+      this.presetProtocolPending = false;
+    } else if (field === "baseUrl") {
+      this.draft.baseUrl = value;
+      if (this.formMode === "add" && this.idAuto) this.updateSuggestedEndpointId();
+    } else if (field === "modelsPath") this.draft.modelsPath = value;
     else if (field === "modelsUrl") this.draft.modelsUrl = value;
     else if (field === "reasoningEfforts") this.draft.reasoningEfforts = value;
     else if (field === "modelIds") this.draft.modelIds = value;
@@ -694,12 +1218,106 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.markConnectionStale(field);
   }
 
+  private focusValidationError(message: string): void {
+    const visible = this.visibleFormFields();
+    const focusField = (field: FormField): boolean => {
+      const index = visible.indexOf(field);
+      if (index < 0) return false;
+      this.formSubView = "fields";
+      this.formSelected = index;
+      return true;
+    };
+    const coordinatorMap: Record<string, CoordinatorField> = {
+      url: "url",
+      routeId: "routeId",
+      token: "token",
+      caFile: "caFile",
+    };
+    const coordinatorMatch = message.match(/queue\.coordinator\.([A-Za-z0-9]+)/i);
+    if (coordinatorMatch) {
+      const field = coordinatorMap[coordinatorMatch[1]!];
+      if (field) {
+        this.formSubView = "coordinator";
+        this.coordinatorSelected = Math.max(0, COORDINATOR_FIELDS.indexOf(field));
+        this.coordinatorEditingField = undefined;
+      }
+      return;
+    }
+    if (/queue\.coordinator/i.test(message) || /remote coordinator/i.test(message)) {
+      this.formSubView = "coordinator";
+      this.coordinatorSelected = 0;
+      return;
+    }
+    const queueMatch = message.match(/queue\.([A-Za-z0-9]+)/i);
+    if (queueMatch) {
+      this.formSubView = "queue";
+      this.queueEditingField = undefined;
+      const field = queueMatch[1] as QueueField;
+      const index = QUEUE_FIELDS.indexOf(field);
+      this.queueSelected = index >= 0 ? index : 0;
+      return;
+    }
+    if (/requestLimits/i.test(message)) {
+      this.formSubView = "limits";
+      this.limitsEditingField = undefined;
+      this.limitsSelected = 0;
+      return;
+    }
+    const retryMatch = message.match(/retry\.([A-Za-z0-9]+)/i);
+    if (retryMatch) {
+      this.formSubView = "retry";
+      this.retryEditingField = undefined;
+      const field = retryMatch[1] as RetryField;
+      const index = RETRY_FIELDS.indexOf(field);
+      this.retrySelected = index >= 0 ? index : 0;
+      return;
+    }
+    if (/fallback/i.test(message)) {
+      this.formSubView = "fallback";
+      this.fallbackEditingIndex = undefined;
+      this.fallbackSelected = 0;
+      return;
+    }
+    if (/profile id|endpoint id|id is required|id field|profiles\.[^.]+\.id/i.test(message)) {
+      if (focusField("id")) return;
+    }
+    if (/name is required/i.test(message)) {
+      if (focusField("name")) return;
+    }
+    if (/baseUrl/i.test(message)) {
+      if (focusField("baseUrl")) return;
+    }
+    if (/api is required|unsupported api|api .*cannot/i.test(message)) {
+      if (focusField("api")) return;
+    }
+    if (/authentication|apiKey/i.test(message)) {
+      if (focusField("auth")) return;
+    }
+    if (/modelsPath/i.test(message)) {
+      if (focusField("modelsPath")) return;
+    }
+    if (/modelsUrl/i.test(message)) {
+      if (focusField("modelsUrl")) return;
+    }
+    if (/modelIds/i.test(message)) {
+      if (focusField("modelIds")) return;
+    }
+    if (/custom headers|header /i.test(message)) {
+      if (focusField("headers")) return;
+    }
+    if (/reasoningEfforts|reasoning/i.test(message)) {
+      if (focusField("reasoningEfforts") || focusField("reasoningProbe")) return;
+    }
+  }
+
   private saveDraft(): void {
     let profile: EndpointProfile;
     try {
       profile = this.validatedDraft();
     } catch (error) {
-      this.notice = { type: "error", message: error instanceof Error ? error.message : String(error) };
+      const message = error instanceof Error ? error.message : String(error);
+      this.notice = { type: "error", message };
+      this.focusValidationError(message);
       return;
     }
     const discovery = profile.discovery.mode === "manual"
@@ -712,6 +1330,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
       this.completion = { profileId: result.profileId, modelCount: result.modelCount };
       this.view = "completion";
       this.notice = undefined;
+      this.discardConfirm = false;
+      this.formInitialFingerprint = JSON.stringify(this.draft);
     });
   }
 
@@ -720,7 +1340,9 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     try {
       profile = this.validatedDraft();
     } catch (error) {
-      this.notice = { type: "error", message: error instanceof Error ? error.message : String(error) };
+      const message = error instanceof Error ? error.message : String(error);
+      this.notice = { type: "error", message };
+      this.focusValidationError(message);
       return;
     }
     if (profile.discovery.mode === "manual") {
@@ -737,27 +1359,31 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     });
   }
 
-  private testSelectedProfile(profileId: string, modelId?: string): void {
+  private testSelectedProfile(profileId: string, modelId?: string, onNotice?: (message: string) => void): void {
     const profile = this.data.config.profiles[profileId];
     const cached = this.data.cache?.profiles[profileId];
+    const report = (type: "info" | "warning" | "error", message: string) => {
+      if (onNotice) onNotice(message);
+      else this.notice = { type, message };
+    };
     if (!profile || !cached) {
-      this.notice = { type: "warning", message: `No cached models for ${profileId}. Refresh first.` };
+      report("warning", `No cached models for ${profileId}. Refresh first.`);
       return;
     }
     const targetModelId = modelId ?? firstUsableModelId(cached);
     if (!targetModelId) {
-      this.notice = { type: "warning", message: `No cached models for ${profileId}. Refresh first.` };
+      report("warning", `No cached models for ${profileId}. Refresh first.`);
       return;
     }
     this.runBusy("Sending test message…", (signal) => this.options.operations.sendTestMessage(profile.id, targetModelId, signal), (result) => {
       if (result?.status === "success") {
-        this.notice = { type: "info", message: `Test message succeeded for ${profileId}/${targetModelId} in ${result.latencyMs}ms.` };
+        report("info", `Test message succeeded for ${profileId}/${targetModelId} in ${result.latencyMs}ms.`);
       } else if (result?.status === "failed") {
-        this.notice = { type: "error", message: `Test message failed for ${profileId}/${targetModelId}: ${result.message}` };
+        report("error", `Test message failed for ${profileId}/${targetModelId}: ${result.message}`);
       } else if (result?.status === "timeout") {
-        this.notice = { type: "warning", message: `Test message timed out for ${profileId}/${targetModelId}.` };
+        report("warning", `Test message timed out for ${profileId}/${targetModelId}.`);
       } else if (result?.status === "cancelled") {
-        this.notice = { type: "warning", message: `Test message cancelled for ${profileId}/${targetModelId}.` };
+        report("warning", `Test message cancelled for ${profileId}/${targetModelId}.`);
       }
     });
   }
@@ -775,6 +1401,9 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
       cache: cachedProfile,
       initialState: this.modelState,
       theme: this.theme(),
+      runtimeApis: this.data.runtimeApis,
+      globalModelOverrides: this.data.config.modelOverrides,
+      modelOverrides: this.data.custom?.providers[profileId]?.modelOverrides,
       onAction: (action) => {
         this.modelState = action.state;
         if (action.type === "back") {
@@ -788,20 +1417,25 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
           return;
         }
         if (action.type === "testModel") {
-          this.testSelectedProfile(profileId, action.modelId);
+          if (this.modelOverlay?.hasUnsavedChanges()) {
+            this.modelOverlay.showNotice("Test messages use saved settings — save changes first (ctrl+s).");
+            this.options.tui.requestRender();
+            return;
+          }
+          this.testSelectedProfile(profileId, action.modelId, (message) => this.modelOverlay?.showNotice(message));
           return;
         }
         if (action.type === "probeReasoning") {
+          if (this.modelOverlay?.hasUnsavedChanges()) {
+            this.modelOverlay.showNotice("Save model changes first (ctrl+s) before probing reasoning.");
+            this.options.tui.requestRender();
+            return;
+          }
           this.runBusy("Probing reasoning efforts…", (signal) => this.options.operations.probeReasoning(profileId, action.modelId, signal), (next) => {
             this.data = next;
             this.openModels(profileId);
           });
-          return;
         }
-        this.runBusy("Editing model fields…", async () => this.options.operations.editModelFields(profileId, action.modelId), (next) => {
-          this.data = next;
-          this.openModels(profileId);
-        });
       },
     });
   }
@@ -810,12 +1444,17 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     const t = this.theme();
     const inner = Math.max(20, width - 4);
     const title = `Queue & Concurrency · ${this.draft.originalId ?? this.draft.id}`;
-    const lines = [padLine(t.accent(t.bold(title)), width), padLine(t.muted("Shared across all Pi processes using this endpoint's concurrency group."), width), padLine("", width)];
+    const lines = [
+      this.formTitleLine(title, width),
+      padLine(t.muted("Shared across all Pi processes using this endpoint's concurrency group."), width),
+      padLine("", width),
+    ];
     const remoteCoordinator = this.draft.queueCoordinatorMode === "remote";
     this.queueSelected = clampIndex(this.queueSelected, QUEUE_FIELDS.length);
+    const window = this.windowFormRows(QUEUE_FIELDS.length, this.queueSelected, 6);
     let selectedFieldLine = -1;
     let selectedDescLine = -1;
-    for (let index = 0; index < QUEUE_FIELDS.length; index += 1) {
+    for (let index = window.start; index < window.end; index += 1) {
       const field = QUEUE_FIELDS[index]!;
       const selected = index === this.queueSelected;
       const marker = selected ? t.accent("→ ") : "  ";
@@ -836,6 +1475,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
         selectedDescLine = lines.length - 1;
       }
     }
+    if (window.scrollLine) lines.push(padLine(t.dim(`  ${window.scrollLine}`), width));
     const transportIssue = queueTransportIssue(this.draft);
     lines.push(padLine("", width));
     if (transportIssue) lines.push(padLine(t.warning(transportIssue), width));
@@ -913,6 +1553,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     }
     this.queueEditingField = field;
     this.input.setValue(editableQueueValue(this.draft, field));
+    this.input.handleInput("\x1b[F");
     this.input.focused = this.focused;
   }
 
@@ -960,18 +1601,17 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     const inner = Math.max(20, width - 4);
     const title = `Provider Fallback · ${this.draft.originalId ?? this.draft.id}`;
     const lines = [
-      padLine(t.accent(t.bold(title)), width),
+      this.formTitleLine(title, width),
       padLine(t.muted("Try another provider only before any output starts."), width),
       padLine("", width),
     ];
     const targets = this.fallbackTargets();
     const rowCount = targets.length + 2;
     this.fallbackSelected = clampIndex(this.fallbackSelected, rowCount);
-    const maxRows = Math.max(5, (process.stdout.rows || 40) - 10);
-    const { start, end } = visibleWindow(rowCount, this.fallbackSelected, maxRows);
+    const window = this.windowFormRows(rowCount, this.fallbackSelected, 6);
     let selectedFieldLine = -1;
     let selectedDescLine = -1;
-    for (let row = start; row < end; row += 1) {
+    for (let row = window.start; row < window.end; row += 1) {
       const selected = row === this.fallbackSelected;
       const marker = selected ? t.accent("→ ") : "  ";
       let label: string;
@@ -1008,13 +1648,11 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
         selectedDescLine = lines.length - 1;
       }
     }
-    if (start > 0 || end < rowCount) {
-      lines.push(padLine(t.dim(`${start > 0 ? "↑" : " "} rows ${start + 1}-${end} of ${rowCount} ${end < rowCount ? "↓" : " "}`), width));
-    }
+    if (window.scrollLine) lines.push(padLine(t.dim(`  ${window.scrollLine}`), width));
     lines.push(padLine("", width));
     if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
     else lines.push(padLine(t.muted(this.fallbackSummary()), width));
-    lines.push(padLine(t.dim(this.fallbackEditingIndex !== undefined ? "enter apply · esc cancel edit" : "enter edit/toggle · a add · x remove · K/J move · ctrl+s save · esc back"), width));
+    lines.push(padLine(t.dim(this.fallbackEditingIndex !== undefined ? "enter apply · esc cancel edit" : "esc back · enter edit/toggle · a add · x remove · K/J move · ctrl+s save"), width));
     return [
       boxTop(width, t),
       ...lines.map((line, lineIndex) => frameLine(line, width, t, lineIndex === selectedFieldLine || lineIndex === selectedDescLine ? t.selectionBg : t.panelBg)),
@@ -1138,14 +1776,15 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     const inner = Math.max(20, width - 4);
     const title = `Remote Coordinator · ${this.draft.originalId ?? this.draft.id}`;
     const lines = [
-      padLine(t.accent(t.bold(title)), width),
+      this.formTitleLine(title, width),
       padLine(t.muted("Coordinator-owned proxy for concurrency limits shared across machines or users."), width),
       padLine("", width),
     ];
     this.coordinatorSelected = clampIndex(this.coordinatorSelected, COORDINATOR_FIELDS.length);
+    const window = this.windowFormRows(COORDINATOR_FIELDS.length, this.coordinatorSelected, 6);
     let selectedFieldLine = -1;
     let selectedDescLine = -1;
-    for (let index = 0; index < COORDINATOR_FIELDS.length; index += 1) {
+    for (let index = window.start; index < window.end; index += 1) {
       const field = COORDINATOR_FIELDS[index]!;
       const selected = index === this.coordinatorSelected;
       const marker = selected ? t.accent("→ ") : "  ";
@@ -1153,8 +1792,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
       let value: string;
       if (selected && this.coordinatorEditingField === field) {
         if (field === "token") {
-          this.tokenInput.focused = this.focused;
-          const typed = this.tokenInput.getValue().length;
+          this.secretInput.focused = this.focused;
+          const typed = this.secretInput.getValue().length;
           value = typed > 0 ? "•".repeat(typed) : this.draft.queueCoordinator?.token ? "(blank keeps stored token)" : "(type token)";
         } else {
           this.input.focused = this.focused;
@@ -1170,6 +1809,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
         selectedDescLine = lines.length - 1;
       }
     }
+    if (window.scrollLine) lines.push(padLine(t.dim(`  ${window.scrollLine}`), width));
     const coordinatorTransportIssue = remoteCoordinatorTransportIssue(this.draft);
     lines.push(padLine("", width));
     if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
@@ -1195,16 +1835,16 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
       if (this.coordinatorEditingField === "token") {
         if (matchesKey(data, Key.escape)) {
           this.coordinatorEditingField = undefined;
-          this.tokenInput = new Input();
+          this.secretInput = new Input();
           return;
         }
         if (isConfirm(data)) {
-          this.applyCoordinatorEdit("token", this.tokenInput.getValue());
+          this.applyCoordinatorEdit("token", this.secretInput.getValue());
           this.coordinatorEditingField = undefined;
-          this.tokenInput = new Input();
+          this.secretInput = new Input();
           return;
         }
-        this.tokenInput.handleInput(data);
+        this.secretInput.handleInput(data);
         return;
       }
       if (matchesKey(data, Key.escape)) {
@@ -1250,8 +1890,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.coordinatorEditingField = field;
     if (field === "token") {
       // Fresh Input so token undo/yank history cannot leak into visible fields.
-      this.tokenInput = new Input();
-      this.tokenInput.focused = this.focused;
+      this.secretInput = new Input();
+      this.secretInput.focused = this.focused;
       return;
     }
     this.input.setValue(editableCoordinatorValue(this.draft, field));
@@ -1292,14 +1932,15 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     const inner = Math.max(20, width - 4);
     const title = `Request Limits · ${this.draft.originalId ?? this.draft.id}`;
     const lines = [
-      padLine(t.accent(t.bold(title)), width),
+      this.formTitleLine(title, width),
       padLine(t.muted("Exact request-body cap with byte-aware automatic compaction."), width),
       padLine("", width),
     ];
     this.limitsSelected = clampIndex(this.limitsSelected, REQUEST_LIMIT_FIELDS.length);
+    const window = this.windowFormRows(REQUEST_LIMIT_FIELDS.length, this.limitsSelected, 6);
     let selectedFieldLine = -1;
     let selectedDescLine = -1;
-    for (let index = 0; index < REQUEST_LIMIT_FIELDS.length; index += 1) {
+    for (let index = window.start; index < window.end; index += 1) {
       const field = REQUEST_LIMIT_FIELDS[index]!;
       const selected = index === this.limitsSelected;
       const marker = selected ? t.accent("→ ") : "  ";
@@ -1318,6 +1959,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
         selectedDescLine = lines.length - 1;
       }
     }
+    if (window.scrollLine) lines.push(padLine(t.dim(`  ${window.scrollLine}`), width));
     lines.push(padLine("", width));
     if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
     else if (!this.draft.requestLimits) {
@@ -1340,14 +1982,15 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     const inner = Math.max(20, width - 4);
     const title = `Automatic Retry · ${this.draft.originalId ?? this.draft.id}`;
     const lines = [
-      padLine(t.accent(t.bold(title)), width),
+      this.formTitleLine(title, width),
       padLine(t.muted("Same-provider retries for connection resets, timeouts and 5xx before output."), width),
       padLine("", width),
     ];
     this.retrySelected = clampIndex(this.retrySelected, RETRY_FIELDS.length);
+    const window = this.windowFormRows(RETRY_FIELDS.length, this.retrySelected, 6);
     let selectedFieldLine = -1;
     let selectedDescLine = -1;
-    for (let index = 0; index < RETRY_FIELDS.length; index += 1) {
+    for (let index = window.start; index < window.end; index += 1) {
       const field = RETRY_FIELDS[index]!;
       const selected = index === this.retrySelected;
       const marker = selected ? t.accent("→ ") : "  ";
@@ -1366,6 +2009,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
         selectedDescLine = lines.length - 1;
       }
     }
+    if (window.scrollLine) lines.push(padLine(t.dim(`  ${window.scrollLine}`), width));
     const retry = resolveEndpointRetryConfig({ retry: this.draft.retry });
     lines.push(padLine("", width));
     if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
@@ -1620,10 +2264,15 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   }
 
   private applyModelChanges(profileId: string, changes: ModelOverlayChanges): void {
-    this.runBusy("Saving model settings…", async () => this.options.operations.saveModelChanges(profileId, changes), (next) => {
-      this.data = next;
-      this.openModels(profileId);
-    });
+    this.runBusy(
+      "Saving model settings…",
+      async () => this.options.operations.saveModelChanges(profileId, changes),
+      (next) => {
+        this.data = next;
+        this.openModels(profileId);
+      },
+      (message) => this.modelOverlay?.showNotice(`Save failed: ${message}`),
+    );
   }
 
   private validatedDraft(): EndpointProfile {
@@ -1633,7 +2282,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     return profile;
   }
 
-  private runBusy<T>(message: string, operation: (signal: AbortSignal) => Promise<T>, onSuccess: (result: T) => void): void {
+  private runBusy<T>(message: string, operation: (signal: AbortSignal) => Promise<T>, onSuccess: (result: T) => void, onError?: (message: string) => void): void {
     if (this.activeAbort) return;
     const controller = new AbortController();
     this.activeAbort = controller;
@@ -1646,6 +2295,10 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
       })
       .catch((error) => {
         if (this.closed) return;
+        if (!controller.signal.aborted && onError) {
+          onError(error instanceof Error ? error.message : String(error));
+          return;
+        }
         this.notice = controller.signal.aborted
           ? { type: "warning", message: "Operation cancelled." }
           : { type: "error", message: error instanceof Error ? error.message : String(error) };
@@ -1659,6 +2312,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
 
   private visibleFormFields(): FormField[] {
     return FORM_FIELDS.filter((field) => {
+      if (field === "preset") return this.formMode === "add";
+      if (field === "discovered") return this.draft.discoveryMode === "endpoint";
       if (field === "modelsPath") return this.draft.discoveryMode === "endpoint";
       if (field === "modelsUrl") return this.draft.discoveryMode === "endpoint";
       if (field === "probe") return this.draft.discoveryMode === "endpoint";
@@ -1669,6 +2324,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   }
 
   private formOptionRows(): string[] {
+    if (this.formSubView === "preset") return ["Custom", ...ENDPOINT_PRESETS.map((preset) => preset.label)];
     if (this.formSubView === "protocol") return [...this.data.runtimeApis, "custom…"];
     if (this.formSubView === "auth") return ["None", "Environment variable", "Literal key", "Shell command"];
     if (this.formSubView === "queueStrategy") return ["fifo (first in, first out)", "round-robin (fair across sessions/PIDs)"];
@@ -1676,12 +2332,20 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   }
 
   private displayFieldValue(field: FormField): string {
+    if (field === "preset") return this.appliedPreset ?? "Custom";
     if (field === "name") return this.draft.name;
     if (field === "id") return this.draft.id;
     if (field === "api") return this.draft.api ?? "<required>";
     if (field === "baseUrl") return this.draft.baseUrl;
     if (field === "auth") return authDisplay(this.draft);
     if (field === "discovery") return this.draft.discoveryMode === "endpoint" ? "Fetch from endpoint" : "Manual model IDs";
+    if (field === "discovered") {
+      if (this.hasValidConnectionResult()) {
+        const count = this.connectionResult!.models.length;
+        return `${count} discovered · enter preview`;
+      }
+      return "Not tested · enter or ctrl+t";
+    }
     if (field === "modelsPath") return this.draft.modelsPath;
     if (field === "modelsUrl") return this.draft.modelsUrl || "(Base URL + path)";
     if (field === "probe") return this.draft.probe ? "Yes" : "No";
@@ -2105,12 +2769,14 @@ function editableLimitsValue(draft: EndpointDraft, field: RequestLimitsField): s
 
 function fieldLabel(field: FormField): string {
   const labels: Record<FormField, string> = {
+    preset: "Preset",
     name: "Display name",
     id: "Endpoint ID",
     api: "API protocol",
     baseUrl: "Base URL",
     auth: "Authentication",
     discovery: "Model discovery",
+    discovered: "Discovered models",
     modelsPath: "Models path",
     modelsUrl: "Models URL",
     probe: "Path probing",
@@ -2129,12 +2795,14 @@ function fieldLabel(field: FormField): string {
 
 function fieldDescription(field: FormField): string {
   const descriptions: Record<FormField, string> = {
+    preset: "Quick-fill common provider defaults (api, baseUrl, env auth, discovery). Confirm the API protocol after applying.",
     name: "Shown in Pi's model selector.",
     id: "Stable endpoint identifier. Must be unique.",
     api: "Required. Choose the wire protocol implemented by the endpoint.",
     baseUrl: "The endpoint root, usually including /v1 when required.",
     auth: "None is valid for local and trusted network endpoints.",
     discovery: "Fetch /models or enter exact model IDs manually.",
+    discovered: "After a connection test, preview discovered model IDs and apply an include-only selection.",
     modelsPath: "Path appended to Base URL during discovery.",
     modelsUrl: "Optional full discovery URL. Overrides Base URL + path when set (e.g. Ollama's http://host:11434/api/tags).",
     probe: "On 404/empty discovery, try /models, /v1/models, /api/tags, /api/models at the origin.",
@@ -2152,11 +2820,41 @@ function fieldDescription(field: FormField): string {
 }
 
 function optionTitle(view: FormSubView): string {
+  if (view === "preset") return "Select endpoint preset";
   if (view === "protocol") return "Select API protocol";
   if (view === "auth") return "Select authentication";
   if (view === "discovery") return "Select model discovery";
   if (view === "queueStrategy") return "Select scheduling strategy";
   return "Endpoint fields";
+}
+
+function isSecretAuthMode(mode: EndpointAuthMode): boolean {
+  return mode === "literal" || mode === "command";
+}
+
+function slugifyEndpointId(value: string): string {
+  return value
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+}
+
+function flowHintsLocal(hints: string[], width: number): string[] {
+  const lines: string[] = [];
+  let current = "";
+  for (const hint of hints) {
+    const candidate = current ? `${current} · ${hint}` : hint;
+    if (current && visibleWidth(candidate) > width) {
+      lines.push(current);
+      current = hint;
+    } else {
+      current = candidate;
+    }
+  }
+  if (current) lines.push(current);
+  return lines;
 }
 
 function isUp(data: string): boolean {

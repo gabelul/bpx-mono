@@ -214,7 +214,7 @@ function isIncluded(profile: EndpointProfile, modelId: string): boolean {
   return !(profile.modelPolicy.exclude?.includes(modelId) ?? false);
 }
 
-function applyModelOverride(model: ModelConfig, ...overrides: Array<Partial<ModelConfig> | undefined>): ModelConfig {
+export function applyModelOverride(model: ModelConfig, ...overrides: Array<Partial<ModelConfig> | undefined>): ModelConfig {
   let result = clone(model);
   for (const override of overrides) {
     if (!override) continue;
