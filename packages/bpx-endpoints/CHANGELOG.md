@@ -1,5 +1,52 @@
 # Changelog
 
+## [0.8.0](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.7.0...bpx-endpoints-v0.8.0) (2026-12-26)
+
+Endpoint failures rarely arrive at a convenient moment. A socket drops halfway through a long session, or a provider says its one stream is busy, and the run dies before you get an answer. Most of this release is about not throwing away the work that came before that.
+
+### Retry before anything streams
+
+Unqueued profiles now retry transient provider failures by default: 2 retries with a 1000 ms base delay that doubles each attempt, plus a bit of jitter. Tune it per endpoint in **Automatic Retry**, or in a profile `retry` block:
+
+```json
+"retry": {
+  "enabled": true,
+  "maxRetries": 2,
+  "baseDelayMs": 1000
+}
+```
+
+- Retries connection resets and refusals, socket hangups, temporary DNS failures, explicit provider timeouts, 5xx and overloaded responses, and streams that end without a completion event.
+- Capacity errors like `stream is busy` or OpenScale's `every agent ... is busy` get the same retry treatment, including when they arrive as a 429. Other 429s stay untouched for the scheduler's `Retry-After` handling or Pi's own agent retry.
+- Once text, thinking or tool calls have streamed, nothing is replayed. Before that point the wrapper drains the failed attempt and tries again; caller cancellation aborts the wait.
+- Auth, quota, billing, context overflow and local request-limit rejections pass straight through. SDK retries stay at zero, so the attempt count you see is the real number of upstream calls.
+
+### Endpoint editor
+
+The endpoint form groups fields into Connection, Models & Discovery, Request Handling and Status. `1` to `4` jumps between sections, `?` opens the key sheet, and `esc` twice discards unsaved changes. If a save fails validation, the form jumps to the field or subview that caused it.
+
+- Presets for OpenAI, OpenRouter, Ollama, LM Studio and Anthropic fill the protocol, base URL, environment auth reference and discovery defaults. The preset's API protocol comes up for confirmation before test or save, and switching presets asks before replacing existing connection details. Suggested IDs follow the name or host and avoid built-in provider IDs and collisions.
+- Literal API keys and shell-command credentials are masked while editing, through a disposable input so undo and yank can't pull them into another field. Blank input keeps the stored credential only when the auth mode stayed the same; `esc` restores the previous mode and value. The coordinator token uses the same protection and no longer appears in runtime error text.
+- `ctrl+t` discovery unlocks a **Discovered models** preview with checkboxes. Applying include-only is an explicit `i` action, dismissing with `esc` changes nothing, and previously picked IDs missing from the current list stay selected.
+- **Provider Fallback** has its own editor (toggle, add, edit, remove, reorder with `K`/`J`, max 16 targets), and **Remote Coordinator** handles Local/Remote mode, URL, route, masked token and CA file. The coordinator form and queue form both warn when a remote coordinator is paired with a lease-only API.
+
+### Model manager
+
+Models now live in one buffered view: policy, parameter sources, custom overrides and managed model API overrides save together on `ctrl+s`, with an unsaved marker and a prompt before discard.
+
+- Search plus filters for all, included, excluded, unavailable, missing-source and overridden. Mark rows with `ctrl+g`, then use `ctrl+b` for batch include, include-only, exclude, source assignment and override clearing. Source assignment picks by source type and provider, resolving each model's own matching candidate and reporting assigned and skipped counts; clearing overrides keeps the wildcard `*`.
+- `ctrl+e` opens the inline **Model Fields** editor with effective `· override` and `· inherited` values. Edit context window, max tokens, cost input/output, reasoning, image input and Model API, clear one field with `x` or blank input, or press `R` twice to reset editable fields while keeping advanced keys (`compat`, `thinkingLevelMap`, `inputLimits`, cache costs). Model API edits go to the managed profile and clear any shadowed custom `api` override.
+- Saves write deltas against the loaded custom overrides and reject the write if `models.custom.json` changed underneath for a touched model. Wildcards, unknown keys, other providers and parameter-source selections for temporarily absent models stay intact. Save errors show inside the model view and keep edits pending; test and reasoning-probe actions wait until you save.
+- Model names stay readable: IDs get the full width, a compact source sits beside them when there's room, and the selected row wraps the full source ID with context, max output, match and overrides. The overlay grows to 140 columns and adapts its row count to terminal height, while still fitting 60x20 with the selected row and footer on screen.
+
+### Fixes
+
+- Tightened the concurrency-busy patterns and made permanent errors (auth, quota, billing, context overflow) win over busy wording.
+- Retry status in the endpoint form now reflects the effective state: queue-owned, defaults, or off with zero retries.
+- `saveModelChanges` now writes managed config changes for policy-only and source-only edits, throws on a missing profile or invalid config instead of reporting success, and keeps source selections for absent models.
+
+Verified before publish: typecheck clean, 38 test files and 392 tests passing (3 skipped for optional e2e/plugin environments), daemon and coordinator bundles unchanged.
+
 ## [0.7.0](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.6.0...bpx-endpoints-v0.7.0) (2026-12-19)
 
 
