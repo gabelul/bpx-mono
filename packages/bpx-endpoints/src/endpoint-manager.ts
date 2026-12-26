@@ -930,11 +930,20 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
         selectedDescLine = lines.length - 1;
       }
     }
+    const retry = resolveEndpointRetryConfig({ retry: this.draft.retry });
     lines.push(padLine("", width));
     if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
-    else if (!this.draft.retry) lines.push(padLine(t.muted("Default: on · 2 retries · 1000 ms base delay."), width));
-    else if (this.draft.retry.enabled === false) lines.push(padLine(t.warning("Automatic retry disabled for this endpoint."), width));
-    else lines.push(padLine(t.muted(`On · ${this.retrySummary()}`), width));
+    else if (this.draft.queueEnabled) {
+      lines.push(padLine(t.warning("Inactive · queue enabled — the scheduler owns retry policy. These settings apply when the queue is disabled."), width));
+    } else if (!this.draft.retry) {
+      lines.push(padLine(t.muted(`Default: on · ${retry.maxRetries} retries · ${retry.baseDelayMs} ms base delay.`), width));
+    } else if (!retry.enabled) {
+      lines.push(padLine(t.warning("Automatic retry disabled for this endpoint."), width));
+    } else if (retry.maxRetries <= 0) {
+      lines.push(padLine(t.warning("Off · 0 retries — automatic retry disabled for this endpoint."), width));
+    } else {
+      lines.push(padLine(t.muted(`On · ${retry.maxRetries} retries · ${retry.baseDelayMs} ms base delay`), width));
+    }
     lines.push(padLine(t.dim(this.retryEditingField ? "enter apply · esc cancel edit" : "enter edit/toggle · ctrl+s save · esc back"), width));
     return [
       boxTop(width, t),
@@ -1004,7 +1013,17 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   private retrySummary(): string {
     const retry = resolveEndpointRetryConfig({ retry: this.draft.retry });
     if (!retry.enabled) return "Off (configured)";
+    if (retry.maxRetries <= 0) return "Off · 0 retries";
     return `${retry.maxRetries} retries · ${retry.baseDelayMs} ms base delay`;
+  }
+
+  private retryFieldSummary(): string {
+    const retry = resolveEndpointRetryConfig({ retry: this.draft.retry });
+    if (this.draft.queueEnabled) return `Inactive · queue enabled · ${retry.maxRetries} retries · ${retry.baseDelayMs} ms`;
+    if (!this.draft.retry) return `On (default) · ${retry.maxRetries} retries · ${retry.baseDelayMs} ms`;
+    if (!retry.enabled) return "Off (configured)";
+    if (retry.maxRetries <= 0) return "Off · 0 retries";
+    return `On · ${retry.maxRetries} retries · ${retry.baseDelayMs} ms base delay`;
   }
 
   private handleLimitsInput(data: string): void {
@@ -1232,11 +1251,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     if (field === "headers") return `${Object.keys(safeParseHeaders(this.draft.headersJson)).length} configured`;
     if (field === "queue") return this.queueSummary();
     if (field === "limits") return this.limitsSummary();
-    if (field === "retry") {
-      if (!this.draft.retry) return "On (default) · 2 retries · 1000 ms";
-      if (this.draft.retry.enabled === false) return "Off (configured)";
-      return `On · ${this.retrySummary()}`;
-    }
+    if (field === "retry") return this.retryFieldSummary();
     return this.draft.enabled ? "Yes" : "No";
   }
 

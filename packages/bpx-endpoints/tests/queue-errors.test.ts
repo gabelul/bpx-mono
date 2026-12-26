@@ -16,6 +16,11 @@ describe("429 classification", () => {
 		expect(result.retryable).toBe(true);
 	});
 
+	it("does not treat standalone retry-shortly or plan-upgrade wording as concurrency busy", () => {
+		expect(classifyRateLimit("429 Rate limit exceeded. Retry shortly.")).toMatchObject({ kind: "rate_limit", retryable: true });
+		expect(classifyRateLimit("Extra agent slots are available on a bigger plan")).toMatchObject({ kind: "unknown", retryable: false });
+	});
+
 	it("distinguishes transient rate limits from permanent quota/billing/auth errors", () => {
 		expect(classifyRateLimit("Rate limit exceeded, try again later")).toMatchObject({ kind: "rate_limit", retryable: true });
 		expect(classifyRateLimit("You have exceeded tokens per minute (TPM) limit")).toMatchObject({ kind: "tpm_limit", retryable: true });

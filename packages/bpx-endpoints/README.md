@@ -135,7 +135,7 @@ Queue size, timeout budgets, cancellation and capacity accounting are identical 
 
 ### 429 handling
 
-The daemon inspects non-2xx `429` responses before forwarding them and classifies them: concurrent stream exhaustion (`stream is busy`, `too many concurrent`), rate limits, tokens/requests per minute, quota, billing and auth failures.
+The daemon inspects non-2xx `429` responses before forwarding them and classifies them: concurrent stream/agent-slot exhaustion (`stream is busy`, `too many concurrent`, `every agent ... is busy`), rate limits, tokens/requests per minute, quota, billing and auth failures. Proxy mode only classifies HTTP `429` responses; a provider busy error embedded inside an HTTP `200` SSE stream is forwarded as stream content rather than replayed by the proxy.
 
 - Transient concurrency/rate-limit 429s requeue the request with a bounded retry count, exponential backoff with jitter, and a group-wide cooldown so several Pi processes don't stampede the provider in lockstep.
 - `Retry-After` and `retry-after-ms` headers are respected when present (seconds or HTTP date); the group waits at least that long.
@@ -189,7 +189,7 @@ Unqueued managed endpoints retry pre-output transport failures on the same provi
 `maxRetries` is 0–10; `baseDelayMs` is 0–60000. Set `"enabled": false` to turn it off for a paid endpoint you'd rather fail fast on.
 
 - Retries connection resets/refusals, socket hangups, temporary DNS failures, explicit provider timeouts, 5xx/overloaded errors and streams that end without a completion event. Auth, billing, quota, context overflow, cancellation and local request-limit failures pass through untouched.
-- Provider capacity/concurrency-busy responses (for example `stream is busy`, `every agent ... is busy`, `extra agent slots`, `retry shortly`) are retried with the same delayed backoff even when they arrive as 429s. Other 429 rate limits are left to the scheduler's `Retry-After` handling or Pi's agent policy.
+- Provider capacity/concurrency-busy responses (for example `stream is busy` or `every agent ... is busy`) are retried with the same delayed backoff even when they arrive as 429s. Other 429 rate limits are left to the scheduler's `Retry-After` handling or Pi's agent policy.
 - Only failures before any content event are retried. The wrapper buffers the provider's `start` event, discards it on a failed attempt, drains the failed stream (releasing any queue slot before the next attempt), and never replays streamed text, thinking or tool calls.
 - Caller cancellation aborts the in-flight attempt and any backoff sleep. Adapter retries stay at `maxRetries: 0` while this wrapper runs, so its attempt count is the real provider-attempt count.
 - Pi's own agent-level auto-retry still applies after a forwarded final error, bounded by Pi's `retry` settings (default 3 tries with a 2s base delay). Our transport retries sit inside one Pi attempt, so the worst-case request count is their product; a prolonged outage still surfaces an error rather than retrying forever.

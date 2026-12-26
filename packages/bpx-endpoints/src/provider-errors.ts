@@ -13,7 +13,7 @@ const CONNECTION_PATTERN =
 const SERVER_TRANSIENT_PATTERN = /\b(?:408|500|502|503|504|529)\b|overloaded|service\s+unavailable|temporar(?:y|ily)|server\s+error|internal\s+error/i;
 const PERMANENT_STATUS_PATTERN = /\b(?:400|401|402|403|404|413|422)\b/;
 const PERMANENT_PATTERN =
-	/\b(?:invalid\s+api\s+key|unauthorized|forbidden|authentication|billing|quota|insufficient_quota|payment|credit\s+balance|account\s+(?:is\s+)?(?:suspended|disabled)|context[_\s-]?(?:length|window)|maximum\s+context|prompt\s+is\s+too\s+long)\b|request_too_large|bpx-endpoints request limit exceeded/i;
+	/\b(?:invalid\s+api\s+key|unauthorized|forbidden|authentication|billing|quota|insufficient_quota|payment|credit\s+balance|account\s+(?:is\s+)?(?:suspended|disabled)|context[_\s-]?(?:length|window)(?:[_\s-]?(?:exceeded|overflow|error))?|maximum\s+context|prompt\s+is\s+too\s+long)\b|request_too_large|bpx-endpoints request limit exceeded/i;
 
 /** True when wording means caller/local cancellation, not an internal timeout abort. */
 export function isCancellationMessage(message: string): boolean {
@@ -31,6 +31,7 @@ export function isRetryableProviderFailure(message: string, signal?: AbortSignal
 	if (signal?.aborted || !message) return false;
 	if (isCancellationMessage(message)) return false;
 	if (PERMANENT_STATUS_PATTERN.test(message)) return false;
+	if (PERMANENT_PATTERN.test(message)) return false;
 	const classification = classifyRateLimit(message);
 	// Provider concurrency/capacity busy responses (including 429s such as
 	// OpenScale's "Every agent your Lite plan runs at once is busy") recover
@@ -39,7 +40,6 @@ export function isRetryableProviderFailure(message: string, signal?: AbortSignal
 	// Other 429 handling belongs to the scheduler (Retry-After) or Pi's agent policy.
 	if (/\b429\b/.test(message)) return false;
 	if (classification.kind !== "unknown") return false;
-	if (PERMANENT_PATTERN.test(message)) return false;
 	return isTimeoutMessage(message) || CONNECTION_PATTERN.test(message) || SERVER_TRANSIENT_PATTERN.test(message);
 }
 
@@ -47,11 +47,11 @@ export function isRetryableProviderFailure(message: string, signal?: AbortSignal
 export function isTransientProviderFailure(message: string, signal?: AbortSignal): boolean {
 	if (signal?.aborted || !message) return false;
 	if (isCancellationMessage(message)) return false;
+	if (PERMANENT_STATUS_PATTERN.test(message)) return false;
+	if (PERMANENT_PATTERN.test(message)) return false;
 	const classification = classifyRateLimit(message);
 	if (classification.kind === "quota" || classification.kind === "billing" || classification.kind === "auth") return false;
 	if (classification.retryable) return true;
-	if (PERMANENT_STATUS_PATTERN.test(message)) return false;
-	if (PERMANENT_PATTERN.test(message)) return false;
 	return /\b(?:429|500|502|503|504|529)\b|overloaded|service\s+unavailable|temporar(?:y|ily)|timed?\s*out|timeout/i.test(message)
 		|| CONNECTION_PATTERN.test(message);
 }

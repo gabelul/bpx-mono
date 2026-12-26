@@ -81,6 +81,52 @@ describe("Endpoint Manager automatic retry editor", () => {
     expect(savedProfile?.retry).toEqual({ enabled: false, maxRetries: 4, baseDelayMs: 250 });
   });
 
+  it("shows retry as inactive when the queue is enabled and preserves stored settings", async () => {
+    let savedProfile: EndpointProfile | undefined;
+    const profile = editableProfile({
+      retry: { enabled: true, maxRetries: 3, baseDelayMs: 2000 },
+      queue: {
+        enabled: true,
+        maxConcurrent: 1,
+        maxQueueSize: 64,
+        queueTimeoutMs: 600000,
+        strategy: "fifo",
+        retryOnBusy: true,
+        maxRetries: 3,
+        retryDelayMs: 5000,
+      },
+    });
+    const overlay = makeOverlay(profile, (next) => { savedProfile = next; });
+    openRetrySubview(overlay);
+    const view = overlay.render(110).join("\n");
+    expect(view).toContain("Inactive · queue enabled");
+    expect(view).toContain("scheduler owns retry policy");
+    overlay.handleInput("\x1b");
+    overlay.handleInput("\x13");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(savedProfile?.retry).toEqual({ enabled: true, maxRetries: 3, baseDelayMs: 2000 });
+  });
+
+  it("shows retry as off when maxRetries is zero", async () => {
+    let savedProfile: EndpointProfile | undefined;
+    const profile = editableProfile({ retry: { enabled: true, maxRetries: 0, baseDelayMs: 500 } });
+    const overlay = makeOverlay(profile, (next) => { savedProfile = next; });
+    overlay.handleInput("e");
+    for (let step = 0; step < 40; step++) {
+      if (overlay.render(110).join("\n").includes("→ Automatic Retry")) break;
+      overlay.handleInput("j");
+    }
+    expect(overlay.render(110).join("\n")).toContain("Off · 0 retries");
+    overlay.handleInput("\r");
+    const view = overlay.render(110).join("\n");
+    expect(view).toContain("Off · 0 retries");
+    expect(view).toContain("automatic retry disabled for this endpoint");
+    overlay.handleInput("\x1b");
+    overlay.handleInput("\x13");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(savedProfile?.retry).toEqual({ enabled: true, maxRetries: 0, baseDelayMs: 500 });
+  });
+
   it("shows an existing retry config and rejects out-of-range edits", async () => {
     let savedProfile: EndpointProfile | undefined;
     const profile = editableProfile({ retry: { enabled: true, maxRetries: 5, baseDelayMs: 2000 } });

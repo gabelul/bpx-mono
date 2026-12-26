@@ -630,7 +630,9 @@ var CONCURRENCY_PATTERNS = [
   /concurrent\s+(?:stream|request|inference)/i,
   /max(?:imum)?\s+(?:concurrent|parallel)\s+(?:streams?|requests?)/i,
   /another\s+request\s+is\s+(?:already\s+)?(?:using|active|running)/i,
-  /stream\s+limit\s+reached/i
+  /stream\s+limit\s+reached/i,
+  /\bevery\s+agent\b.{0,100}\bis\s+busy\b/i,
+  /\ball\s+agent\s+slots?\s+(?:are\s+)?(?:busy|occupied|in\s+use)\b/i
 ];
 var QUOTA_PATTERNS = [
   /quota/i,

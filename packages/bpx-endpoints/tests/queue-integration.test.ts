@@ -364,6 +364,36 @@ describe("cross-process queue integration", () => {
 		expect(status?.groups[0]?.stats.retried).toBe(1);
 	}, 20_000);
 
+	it("10b. HTTP 429 OpenScale agent-slot busy body is retried and succeeds", async () => {
+		let calls = 0;
+		const upstream = await mockUpstream({
+			handler: async (ctx) => {
+				calls += 1;
+				if (calls === 1) {
+					ctx.sendJson(429, {
+						error: {
+							message: "Every agent your Lite plan runs at once is busy, extra agent slots included. Retry shortly, or run more at once on a bigger plan: https://app.openscale.so/app/unlimited",
+							type: "rate_limit_error",
+						},
+					});
+					return;
+				}
+				ctx.sendJson(200, { ok: true, attempt: calls });
+			},
+		});
+		const agentDir = freshAgentDir();
+		const runtime = createRuntime(agentDir, [
+			route("openscale", upstream.baseUrl, { policy: testPolicy({ maxConcurrent: 1, retryOnBusy: true, maxRetries: 1, retryDelayMs: 50, queueTimeoutMs: 8000 }) }),
+		]);
+		const result = await requestThrough(runtime, `${upstream.baseUrl}/chat/completions`);
+		expect(result.status).toBe(200);
+		expect(result.json).toMatchObject({ ok: true, attempt: 2 });
+		expect(upstream.stats.totalRequests).toBe(2);
+		const status = await runtime.getStatus();
+		expect(status?.groups[0]?.stats.upstream429).toBe(1);
+		expect(status?.groups[0]?.stats.retried).toBe(1);
+	}, 20_000);
+
 	it("11. permanent quota exhaustion is not retried indefinitely", async () => {
 		const upstream = await mockUpstream({
 			handler: async (ctx) => {

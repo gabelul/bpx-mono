@@ -116,6 +116,30 @@ describe("provider failure classification", () => {
 		expect(isRetryableProviderFailure(message)).toBe(true);
 		expect(isTransientProviderFailure(message)).toBe(true);
 		expect(isRetryableProviderFailure("Every agent your Lite plan runs at once is busy")).toBe(true);
+		expect(isRetryableProviderFailure("Every agent on your plan is busy")).toBe(true);
+	});
+
+	it("rejects unrelated retry-shortly, plan-upgrade and permanent mixed errors", () => {
+		const notRetryable = [
+			"429 Rate limit exceeded. Retry shortly.",
+			"429 Tokens per minute exceeded. Retry shortly.",
+			"Extra agent slots are available on a bigger plan",
+			"Monthly quota reached. Every agent is busy.",
+			"403 stream is busy",
+			"context_length_exceeded: stream is busy",
+		];
+		for (const message of notRetryable) {
+			expect(isRetryableProviderFailure(message), message).toBe(false);
+		}
+		const notFallback = [
+			"Extra agent slots are available on a bigger plan",
+			"Monthly quota reached. Every agent is busy.",
+			"403 stream is busy",
+			"context_length_exceeded: stream is busy",
+		];
+		for (const message of notFallback) {
+			expect(isTransientProviderFailure(message), message).toBe(false);
+		}
 	});
 
 	it("keeps 429s fallback-eligible and ignores aborted caller signals", () => {
@@ -548,6 +572,110 @@ describe("retry registration integration", () => {
 		const unmanagedEvents = await collect(configB.streamSimple(modelFor("unmanaged", "other-model", upstreamB.baseUrl), context, { apiKey: "sk-test" } as SimpleStreamOptions));
 		expect(upstreamB.stats.totalRequests).toBe(2);
 		expect(unmanagedEvents.some((event) => event.type === "text_delta" && event.delta === "from-b")).toBe(true);
+	}, 20_000);
+
+	it("removes a stale retry handler when an endpoint re-registers with retry disabled", async () => {
+		let alphaRequests = 0;
+		const upstreamA = await startMockUpstream({
+			handler: async (ctx) => {
+				alphaRequests += 1;
+				if (alphaRequests === 1 || alphaRequests === 3) {
+					ctx.req.socket.destroy();
+					return;
+				}
+				const chunk = (delta: Record<string, unknown>, finish: string | null = null) =>
+					`data: ${JSON.stringify({ id: "chatcmpl-a", object: "chat.completion.chunk", created: 1, model: "alpha-model", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+				await ctx.streamChunks([chunk({ role: "assistant", content: "from-a" }), chunk({}, "stop"), "data: [DONE]\n\n"], 0, {
+					"content-type": "text/event-stream; charset=utf-8",
+				});
+			},
+		});
+		let betaRequests = 0;
+		const upstreamB = await startMockUpstream({
+			handler: async (ctx) => {
+				betaRequests += 1;
+				if (betaRequests === 2) {
+					ctx.req.socket.destroy();
+					return;
+				}
+				const chunk = (delta: Record<string, unknown>, finish: string | null = null) =>
+					`data: ${JSON.stringify({ id: "chatcmpl-b", object: "chat.completion.chunk", created: 1, model: "beta-model", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+				await ctx.streamChunks([chunk({ role: "assistant", content: "from-b" }), chunk({}, "stop"), "data: [DONE]\n\n"], 0, {
+					"content-type": "text/event-stream; charset=utf-8",
+				});
+			},
+		});
+		mocks.push(upstreamA, upstreamB);
+		const agentDir = mkdtempSync(join(tmpdir(), "bpx-retry-stale-"));
+		dirs.push(agentDir);
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		mkdirSync(join(agentDir, "bpx-endpoints"), { recursive: true });
+		const base = (id: string, baseUrl: string): EndpointProfile => ({
+			id,
+			enabled: true,
+			name: id,
+			api: "openai-completions",
+			baseUrl,
+			apiKey: "sk-test",
+			discovery: { mode: "manual", modelsPath: "/models", modelIds: [`${id}-model`] },
+			modelPolicy: { mode: "includeAll", exclude: [] },
+			retry: { maxRetries: 1, baseDelayMs: 1 },
+		});
+		const profileA = base("alpha", upstreamA.baseUrl);
+		const profileB = base("beta", upstreamB.baseUrl);
+		const model = (id: string) => ({
+			id,
+			name: id,
+			api: "openai-completions",
+			reasoning: false,
+			input: ["text" as const],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 8192,
+			maxTokens: 1024,
+		});
+		const generated: ModelsConfig = {
+			providers: {
+				alpha: { name: "alpha", api: "openai-completions", baseUrl: upstreamA.baseUrl, apiKey: "sk-test", models: [model("alpha-model")] },
+				beta: { name: "beta", api: "openai-completions", baseUrl: upstreamB.baseUrl, apiKey: "sk-test", models: [model("beta-model")] },
+			},
+		};
+		const managed: ManagedConfig = { version: 1, profiles: { alpha: profileA, beta: profileB } };
+		writeFileSync(join(agentDir, "bpx-endpoints.json"), JSON.stringify(managed));
+		writeFileSync(join(agentDir, "bpx-endpoints", "models.generated.json"), JSON.stringify(generated));
+		const registered = new Map<string, any>();
+		const fakePi = {
+			registerProvider: (id: string, config: unknown) => registered.set(id, config),
+			unregisterProvider: (id: string) => registered.delete(id),
+		};
+		await registerGeneratedProviders(fakePi as never);
+		const oldDispatcher = registered.get("alpha")?.streamSimple;
+		const dispatcherB = registered.get("beta")?.streamSimple;
+		expect(oldDispatcher).toBeTypeOf("function");
+		expect(oldDispatcher).toBe(dispatcherB);
+
+		const alphaFirst = await collect(oldDispatcher(modelFor("alpha", "alpha-model", upstreamA.baseUrl), context, { apiKey: "sk-test" } as SimpleStreamOptions));
+		expect(upstreamA.stats.totalRequests).toBe(2);
+		expect(alphaFirst.some((event) => event.type === "text_delta" && event.delta === "from-a")).toBe(true);
+		const betaFirst = await collect(oldDispatcher(modelFor("beta", "beta-model", upstreamB.baseUrl), context, { apiKey: "sk-test" } as SimpleStreamOptions));
+		expect(upstreamB.stats.totalRequests).toBe(1);
+		expect(betaFirst.some((event) => event.type === "text_delta" && event.delta === "from-b")).toBe(true);
+
+		// Re-register alpha without retry while beta on the same API stays enabled.
+		profileA.retry = { enabled: false };
+		writeFileSync(join(agentDir, "bpx-endpoints.json"), JSON.stringify(managed));
+		await registerGeneratedProviders(fakePi as never);
+		expect(registered.get("alpha")?.streamSimple).toBeUndefined();
+		expect(registered.get("beta")?.streamSimple).toBe(oldDispatcher);
+
+		// The previously returned dispatcher must no longer route alpha to a retry handler.
+		const alphaSecond = await collect(oldDispatcher(modelFor("alpha", "alpha-model", upstreamA.baseUrl), context, { apiKey: "sk-test" } as SimpleStreamOptions));
+		expect(upstreamA.stats.totalRequests).toBe(3);
+		expect(alphaSecond.at(-1)?.type).toBe("error");
+		// Beta's handler is still live through the shared dispatcher and retries a dropped socket.
+		const betaSecond = await collect(oldDispatcher(modelFor("beta", "beta-model", upstreamB.baseUrl), context, { apiKey: "sk-test" } as SimpleStreamOptions));
+		expect(upstreamB.stats.totalRequests).toBe(3);
+		expect(betaSecond.some((event) => event.type === "text_delta" && event.delta === "from-b")).toBe(true);
+		expect(betaSecond.at(-1)?.type).toBe("done");
 	}, 20_000);
 
 	it("does not wrap a generated provider that has no managed profile", async () => {
