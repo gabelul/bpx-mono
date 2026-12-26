@@ -308,7 +308,7 @@ function validateProfile(profile: EndpointProfile): void {
 	}
 }
 
-function normalizeFallbackConfig(input: unknown, profileId: string): { enabled: boolean; targets: Array<{ provider: string; model: string }> } {
+export function normalizeFallbackConfig(input: unknown, profileId: string): { enabled: boolean; targets: Array<{ provider: string; model: string }> } {
 	if (!isRecord(input)) throw new Error(`Profile ${profileId}: fallback must be an object`);
 	if (input.enabled !== undefined && typeof input.enabled !== "boolean") throw new Error(`Profile ${profileId}: fallback.enabled must be a boolean`);
 	const rawTargets = input.targets;

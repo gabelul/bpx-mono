@@ -1,7 +1,7 @@
 import { Input, Key, matchesKey, truncateToWidth, visibleWidth, type Component, type Focusable, type TUI } from "@earendil-works/pi-tui";
 import { supportsEffortPolicy } from "./reasoning.js";
-import { normalizeProfile } from "./config.js";
-import { effectiveEndpointQueueConfig, queueTransportDiagnostic } from "./queue-config.js";
+import { normalizeFallbackConfig, normalizeProfile } from "./config.js";
+import { effectiveEndpointQueueConfig, queueTransportDiagnostic, queueTransportMode } from "./queue-config.js";
 import { REQUEST_LIMIT_DEFAULTS, normalizeRequestLimitsConfig } from "./request-limits.js";
 import { normalizeRetryConfig, resolveEndpointRetryConfig } from "./retry-config.js";
 import { ModelManagerOverlay, boxBottom, boxTop, frameLine, plainOverlayTheme, type ModelOverlayChanges, type ModelOverlayState, type OverlayTheme } from "./tui.js";
@@ -18,18 +18,28 @@ import type {
 
 type SessionView = "list" | "form" | "models" | "completion";
 type FormMode = "add" | "edit";
-type FormSubView = "fields" | "protocol" | "auth" | "discovery" | "queue" | "queueStrategy" | "limits" | "retry";
-type FormField = "name" | "id" | "api" | "baseUrl" | "auth" | "discovery" | "modelsPath" | "modelsUrl" | "probe" | "reasoningProbe" | "reasoningEfforts" | "modelIds" | "headers" | "queue" | "limits" | "retry" | "enabled";
-type QueueField = "enabled" | "maxConcurrent" | "maxQueueSize" | "queueTimeoutMs" | "strategy" | "concurrencyGroup" | "retryOnBusy" | "maxRetries" | "retryDelayMs";
+type FormSubView = "fields" | "protocol" | "auth" | "discovery" | "queue" | "queueStrategy" | "coordinator" | "limits" | "retry" | "fallback";
+type FormField = "name" | "id" | "api" | "baseUrl" | "auth" | "discovery" | "modelsPath" | "modelsUrl" | "probe" | "reasoningProbe" | "reasoningEfforts" | "modelIds" | "headers" | "queue" | "limits" | "retry" | "fallback" | "enabled";
+type QueueField = "enabled" | "maxConcurrent" | "maxQueueSize" | "queueTimeoutMs" | "strategy" | "concurrencyGroup" | "retryOnBusy" | "maxRetries" | "retryDelayMs" | "coordinator";
+type CoordinatorField = "mode" | "url" | "routeId" | "token" | "caFile";
 type RequestLimitsField = "enabled" | "maxBodyMiB" | "warningPercent" | "autoCompactPercent" | "targetPercent" | "autoCompact" | "maxCompactionAttempts" | "showNotifications";
 type RetryField = "enabled" | "maxRetries" | "baseDelayMs";
 
-const FORM_FIELDS: FormField[] = ["name", "id", "api", "baseUrl", "auth", "discovery", "modelsPath", "modelsUrl", "probe", "reasoningProbe", "reasoningEfforts", "modelIds", "headers", "queue", "limits", "retry", "enabled"];
-const QUEUE_FIELDS: QueueField[] = ["enabled", "maxConcurrent", "maxQueueSize", "queueTimeoutMs", "strategy", "concurrencyGroup", "retryOnBusy", "maxRetries", "retryDelayMs"];
+const FORM_SECTIONS: Array<{ title: string; fields: FormField[] }> = [
+  { title: "Connection", fields: ["name", "id", "api", "baseUrl", "auth", "headers"] },
+  { title: "Models & Discovery", fields: ["discovery", "modelsPath", "modelsUrl", "probe", "reasoningProbe", "reasoningEfforts", "modelIds"] },
+  { title: "Request Handling", fields: ["queue", "limits", "retry", "fallback"] },
+  { title: "Status", fields: ["enabled"] },
+];
+const FORM_FIELDS: FormField[] = FORM_SECTIONS.flatMap((section) => section.fields);
+const QUEUE_FIELDS: QueueField[] = ["enabled", "maxConcurrent", "maxQueueSize", "queueTimeoutMs", "strategy", "concurrencyGroup", "retryOnBusy", "maxRetries", "retryDelayMs", "coordinator"];
+const QUEUE_REMOTE_SERVER_MANAGED: QueueField[] = ["maxConcurrent", "maxQueueSize", "strategy", "concurrencyGroup", "retryOnBusy", "maxRetries", "retryDelayMs"];
+const COORDINATOR_FIELDS: CoordinatorField[] = ["mode", "url", "routeId", "token", "caFile"];
 const REQUEST_LIMIT_FIELDS: RequestLimitsField[] = ["enabled", "maxBodyMiB", "warningPercent", "autoCompactPercent", "targetPercent", "autoCompact", "maxCompactionAttempts", "showNotifications"];
 const RETRY_FIELDS: RetryField[] = ["enabled", "maxRetries", "baseDelayMs"];
 const QUEUE_STRATEGIES = ["fifo", "round-robin"] as const;
 const AUTH_MODES: EndpointAuthMode[] = ["none", "environment", "literal", "command"];
+const MAX_FALLBACK_TARGETS = 16;
 
 interface CompletionState {
   profileId: string;
@@ -73,10 +83,14 @@ export function endpointDraftFromProfile(profile: EndpointProfile): EndpointDraf
     queueRetryOnBusy: queue.retryOnBusy,
     queueMaxRetries: String(queue.maxRetries),
     queueRetryDelayMs: String(queue.retryDelayMs),
-    ...(profile.queue?.coordinator ? { queueCoordinator: profile.queue.coordinator } : {}),
-    ...(profile.fallback ? { fallback: profile.fallback } : {}),
+    queueCoordinatorMode: profile.queue?.coordinator ? "remote" : "local",
+    ...(profile.queue?.coordinator ? { queueCoordinator: structuredClone(profile.queue.coordinator) } : {}),
+    ...(profile.fallback ? { fallback: structuredClone(profile.fallback) } : {}),
     ...(profile.retry ? { retry: structuredClone(profile.retry) } : {}),
     ...(profile.requestLimits ? { requestLimits: structuredClone(profile.requestLimits) } : {}),
+    ...(profile.modelPolicy ? { modelPolicy: structuredClone(profile.modelPolicy) } : {}),
+    ...(profile.parameterSourceSelections ? { parameterSourceSelections: structuredClone(profile.parameterSourceSelections) } : {}),
+    ...(profile.modelOverrides ? { modelOverrides: structuredClone(profile.modelOverrides) } : {}),
   };
 }
 
@@ -107,13 +121,18 @@ export function newEndpointDraft(config: ManagedConfig): EndpointDraft {
     queueRetryOnBusy: true,
     queueMaxRetries: "3",
     queueRetryDelayMs: "5000",
+    queueCoordinatorMode: "local",
   };
 }
 
 export function profileFromEndpointDraft(draft: EndpointDraft): EndpointProfile {
   const headers = parseHeaders(draft.headersJson);
   const modelIds = parseModelIds(draft.modelIds);
-  const queue = draft.queueConfigured || draft.queueEnabled
+  if (draft.queueCoordinatorMode === "remote" && !draft.queueCoordinator) {
+    throw new Error(`Profile ${draft.id}: remote coordinator is selected but coordinator settings are missing`);
+  }
+  const queueConfigured = draft.queueConfigured || draft.queueEnabled || draft.queueCoordinatorMode === "remote";
+  const queue = queueConfigured
     ? {
         enabled: draft.queueEnabled,
         maxConcurrent: Number(draft.queueMaxConcurrent.trim()),
@@ -124,7 +143,7 @@ export function profileFromEndpointDraft(draft: EndpointDraft): EndpointProfile 
         retryOnBusy: draft.queueRetryOnBusy,
         maxRetries: Number(draft.queueMaxRetries.trim()),
         retryDelayMs: Number(draft.queueRetryDelayMs.trim()),
-        ...(draft.queueCoordinator ? { coordinator: draft.queueCoordinator } : {}),
+        ...(draft.queueCoordinatorMode === "remote" && draft.queueCoordinator ? { coordinator: draft.queueCoordinator } : {}),
       }
     : undefined;
   return normalizeProfile({
@@ -139,6 +158,9 @@ export function profileFromEndpointDraft(draft: EndpointDraft): EndpointProfile 
     ...(draft.fallback ? { fallback: draft.fallback } : {}),
     ...(draft.retry ? { retry: draft.retry } : {}),
     ...(draft.requestLimits ? { requestLimits: draft.requestLimits } : {}),
+    ...(draft.modelPolicy ? { modelPolicy: draft.modelPolicy } : {}),
+    ...(draft.parameterSourceSelections ? { parameterSourceSelections: draft.parameterSourceSelections } : {}),
+    ...(draft.modelOverrides ? { modelOverrides: draft.modelOverrides } : {}),
     reasoningEfforts: parseModelIds(draft.reasoningEfforts),
     discovery: draft.discoveryMode === "manual"
       ? { mode: "manual", modelsPath: draft.modelsPath.trim() || "/models", reasoningProbe: draft.reasoningProbe, modelIds }
@@ -156,6 +178,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   private optionSelected = 0;
   private draft: EndpointDraft;
   private input = new Input();
+  private tokenInput = new Input();
   private editingField: FormField | undefined;
   private notice: { type: "info" | "warning" | "error"; message: string } | undefined;
   private connectionResult: EndpointDiscoveryResult | undefined;
@@ -171,6 +194,10 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   private limitsEditingField: RequestLimitsField | undefined;
   private retrySelected = 0;
   private retryEditingField: RetryField | undefined;
+  private fallbackSelected = 0;
+  private fallbackEditingIndex: number | undefined;
+  private coordinatorSelected = 0;
+  private coordinatorEditingField: CoordinatorField | undefined;
   private queueSnapshot: SchedulerStatus | undefined;
   private queuePollTimer: ReturnType<typeof setInterval> | undefined;
   private queuePollBusy = false;
@@ -201,13 +228,23 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
 
   set focused(value: boolean) {
     this._focused = value;
-    this.input.focused = value && (this.editingField !== undefined || this.queueEditingField !== undefined || this.limitsEditingField !== undefined || this.retryEditingField !== undefined);
+    this.input.focused = value && (
+      this.editingField !== undefined ||
+      this.queueEditingField !== undefined ||
+      this.limitsEditingField !== undefined ||
+      this.retryEditingField !== undefined ||
+      this.fallbackEditingIndex !== undefined ||
+      (this.coordinatorEditingField !== undefined && this.coordinatorEditingField !== "token")
+    );
+    this.tokenInput.focused = value && this.coordinatorEditingField === "token";
   }
 
   render(width: number): string[] {
     if (this.view === "form" && this.formSubView === "queue") return this.renderQueueForm(width);
+    if (this.view === "form" && this.formSubView === "coordinator") return this.renderCoordinatorForm(width);
     if (this.view === "form" && this.formSubView === "limits") return this.renderLimitsForm(width);
     if (this.view === "form" && this.formSubView === "retry") return this.renderRetryForm(width);
+    if (this.view === "form" && this.formSubView === "fallback") return this.renderFallbackForm(width);
     if (this.view === "form") return this.renderForm(width);
     if (this.view === "models") return this.requireModelOverlay().render(width);
     if (this.view === "completion") return this.renderCompletion(width);
@@ -285,7 +322,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
 
     lines.push(padLine("", width));
     if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
-    lines.push(padLine(t.dim("enter models · a add · e edit · r refresh · t test · y clone · x delete · o on/off · c overrides · esc close"), width));
+    lines.push(padLine(t.dim("enter models · a add · e edit · r refresh · t test · y clone · x delete · o on/off"), width));
+    lines.push(padLine(t.dim("c advanced overrides (models.custom.json) · esc close"), width));
     return [
       boxTop(width, t),
       ...lines.map((line, lineIndex) => frameLine(line, width, t, lineIndex === selectedRowLine ? t.selectionBg : t.panelBg)),
@@ -303,17 +341,25 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
 
     const visibleFields = this.visibleFormFields();
     this.formSelected = clampIndex(this.formSelected, visibleFields.length);
+    const maxFieldRows = Math.max(4, (process.stdout.rows || 40) - 15);
+    const { start, end } = visibleWindow(visibleFields.length, this.formSelected, maxFieldRows);
     let selectedFieldLine = -1;
     let selectedDescLine = -1;
-    for (let index = 0; index < visibleFields.length; index += 1) {
+    let lastSection = "";
+    for (let index = start; index < end; index += 1) {
       const field = visibleFields[index]!;
+      const section = sectionTitleForField(field);
+      if (section !== lastSection) {
+        lines.push(padLine(t.muted(t.bold(section)), width));
+        lastSection = section;
+      }
       const selected = index === this.formSelected;
       const marker = selected ? t.accent("→ ") : "  ";
-      const label = fitCell(fieldLabel(field), 17);
+      const label = fitCell(fieldLabel(field), 21);
       let value: string;
       if (selected && this.editingField === field) {
         this.input.focused = this.focused;
-        value = this.input.render(Math.max(10, inner - 22))[0] ?? "";
+        value = this.input.render(Math.max(10, inner - 26))[0] ?? "";
       } else {
         value = this.displayFieldValue(field);
       }
@@ -323,6 +369,9 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
         lines.push(padLine(`    ${t.dim(fieldDescription(field))}`, width));
         selectedDescLine = lines.length - 1;
       }
+    }
+    if (start > 0 || end < visibleFields.length) {
+      lines.push(padLine(t.dim(`${start > 0 ? "↑" : " "} ${start + 1}-${end} of ${visibleFields.length} fields ${end < visibleFields.length ? "↓" : " "}`), width));
     }
 
     lines.push(padLine("", width));
@@ -411,8 +460,10 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
 
   private handleFormInput(data: string): void {
     if (this.formSubView === "queue") return this.handleQueueInput(data);
+    if (this.formSubView === "coordinator") return this.handleCoordinatorInput(data);
     if (this.formSubView === "limits") return this.handleLimitsInput(data);
     if (this.formSubView === "retry") return this.handleRetryInput(data);
+    if (this.formSubView === "fallback") return this.handleFallbackInput(data);
     if (this.editingField) return this.handleFieldEditInput(data);
     if (this.formSubView !== "fields") return this.handleFormOptionInput(data);
     if (matchesKey(data, Key.escape)) return this.returnToList();
@@ -475,6 +526,11 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.limitsSelected = 0;
     this.retryEditingField = undefined;
     this.retrySelected = 0;
+    this.fallbackEditingIndex = undefined;
+    this.fallbackSelected = 0;
+    this.coordinatorEditingField = undefined;
+    this.coordinatorSelected = 0;
+    this.tokenInput = new Input();
     this.draft = newEndpointDraft(this.data.config);
     this.connectionResult = undefined;
     this.connectionFingerprint = undefined;
@@ -492,6 +548,11 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.limitsSelected = 0;
     this.retryEditingField = undefined;
     this.retrySelected = 0;
+    this.fallbackEditingIndex = undefined;
+    this.fallbackSelected = 0;
+    this.coordinatorEditingField = undefined;
+    this.coordinatorSelected = 0;
+    this.tokenInput = new Input();
     this.draft = endpointDraftFromProfile(profile);
     this.connectionResult = undefined;
     this.connectionFingerprint = undefined;
@@ -505,6 +566,9 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     this.queueEditingField = undefined;
     this.limitsEditingField = undefined;
     this.retryEditingField = undefined;
+    this.fallbackEditingIndex = undefined;
+    this.coordinatorEditingField = undefined;
+    this.tokenInput = new Input();
     this.modelOverlay = undefined;
     this.completion = undefined;
     this.notice = undefined;
@@ -543,6 +607,12 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
       this.retryEditingField = undefined;
       return;
     }
+    if (field === "fallback") {
+      this.formSubView = "fallback";
+      this.fallbackSelected = 0;
+      this.fallbackEditingIndex = undefined;
+      return;
+    }
     if (field === "enabled") {
       this.draft.enabled = !this.draft.enabled;
       return;
@@ -559,6 +629,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     }
     this.editingField = field;
     this.input.setValue(this.editableFieldValue(field));
+    // Input.setValue keeps the previous cursor; move it to the end so typing appends.
+    this.input.handleInput("\x1b[F");
     this.input.focused = this.focused;
   }
 
@@ -739,6 +811,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     const inner = Math.max(20, width - 4);
     const title = `Queue & Concurrency · ${this.draft.originalId ?? this.draft.id}`;
     const lines = [padLine(t.accent(t.bold(title)), width), padLine(t.muted("Shared across all Pi processes using this endpoint's concurrency group."), width), padLine("", width)];
+    const remoteCoordinator = this.draft.queueCoordinatorMode === "remote";
     this.queueSelected = clampIndex(this.queueSelected, QUEUE_FIELDS.length);
     let selectedFieldLine = -1;
     let selectedDescLine = -1;
@@ -751,6 +824,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
       if (selected && this.queueEditingField === field) {
         this.input.focused = this.focused;
         value = this.input.render(Math.max(10, inner - 26))[0] ?? "";
+      } else if (isQueueServerManagedField(field, remoteCoordinator)) {
+        value = "server-managed";
       } else {
         value = displayQueueValue(this.draft, field);
       }
@@ -761,11 +836,17 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
         selectedDescLine = lines.length - 1;
       }
     }
-    const transportIssue = this.draft.queueEnabled && this.draft.api ? queueTransportDiagnostic(this.draft.api) : undefined;
+    const transportIssue = queueTransportIssue(this.draft);
     lines.push(padLine("", width));
     if (transportIssue) lines.push(padLine(t.warning(transportIssue), width));
     else if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
-    else lines.push(padLine(t.muted(`Group: ${this.draft.queueConcurrencyGroup.trim() || this.draft.id || "(endpoint id)"}`), width));
+    else if (remoteCoordinator && !this.draft.queueEnabled) {
+      lines.push(padLine(t.warning("Inactive · queue disabled — remote coordinator settings are saved but unused until the queue is enabled."), width));
+    } else if (remoteCoordinator) {
+      lines.push(padLine(t.muted("Remote coordinator active · concurrency, strategy and retry fields are server-managed; queueTimeoutMs still pads the client wait."), width));
+    } else {
+      lines.push(padLine(t.muted(`Group: ${this.draft.queueConcurrencyGroup.trim() || this.draft.id || "(endpoint id)"}`), width));
+    }
     lines.push(padLine(t.dim(this.queueEditingField ? "enter apply · esc cancel edit" : "enter edit/toggle · ctrl+s save · esc back"), width));
     return [
       boxTop(width, t),
@@ -804,6 +885,16 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   }
 
   private activateQueueField(field: QueueField): void {
+    if (field === "coordinator") {
+      this.formSubView = "coordinator";
+      this.coordinatorSelected = 0;
+      this.coordinatorEditingField = undefined;
+      return;
+    }
+    if (isQueueServerManagedField(field, this.draft.queueCoordinatorMode === "remote")) {
+      this.notice = { type: "warning", message: "This queue field is managed by the remote coordinator route policy." };
+      return;
+    }
     if (field === "enabled") {
       this.draft.queueEnabled = !this.draft.queueEnabled;
       this.draft.queueConfigured = true;
@@ -848,6 +939,351 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
         break;
       default:
         break;
+    }
+  }
+
+  private fallbackTargets(): Array<{ provider: string; model: string }> {
+    return this.draft.fallback?.targets ?? [];
+  }
+
+  private fallbackSummary(): string {
+    const fallback = this.draft.fallback;
+    const count = this.fallbackTargets().length;
+    if (!fallback) return "Off";
+    if (!fallback.enabled) return count > 0 ? `Off · ${count} saved target${count === 1 ? "" : "s"}` : "Off";
+    if (count === 0) return "Inactive · no targets";
+    return `On · ${count} target${count === 1 ? "" : "s"}`;
+  }
+
+  private renderFallbackForm(width: number): string[] {
+    const t = this.theme();
+    const inner = Math.max(20, width - 4);
+    const title = `Provider Fallback · ${this.draft.originalId ?? this.draft.id}`;
+    const lines = [
+      padLine(t.accent(t.bold(title)), width),
+      padLine(t.muted("Try another provider only before any output starts."), width),
+      padLine("", width),
+    ];
+    const targets = this.fallbackTargets();
+    const rowCount = targets.length + 2;
+    this.fallbackSelected = clampIndex(this.fallbackSelected, rowCount);
+    const maxRows = Math.max(5, (process.stdout.rows || 40) - 10);
+    const { start, end } = visibleWindow(rowCount, this.fallbackSelected, maxRows);
+    let selectedFieldLine = -1;
+    let selectedDescLine = -1;
+    for (let row = start; row < end; row += 1) {
+      const selected = row === this.fallbackSelected;
+      const marker = selected ? t.accent("→ ") : "  ";
+      let label: string;
+      let value = "";
+      let description: string;
+      if (row === 0) {
+        label = fitCell("Enabled", 20);
+        value = this.draft.fallback ? (this.draft.fallback.enabled ? "Yes" : "No") : "No (default)";
+        description = "Enable fallback attempts. Disabling keeps saved targets; adding a target does not silently enable fallback.";
+      } else if (row <= targets.length) {
+        const target = targets[row - 1]!;
+        label = fitCell(`${row}.`, 4) + " ";
+        if (selected && this.fallbackEditingIndex === row - 1) {
+          this.input.focused = this.focused;
+          value = this.input.render(Math.max(10, inner - 28))[0] ?? "";
+        } else {
+          value = `${target.provider}/${target.model}`;
+        }
+        description = "Ordered provider/model target. Split at the first slash so model IDs may contain more slashes.";
+      } else {
+        label = fitCell("+ Add target", 20);
+        if (selected && this.fallbackEditingIndex === targets.length) {
+          this.input.focused = this.focused;
+          value = this.input.render(Math.max(10, inner - 24))[0] ?? "";
+        } else {
+          value = targets.length === 0 ? "(no targets yet)" : "";
+        }
+        description = `Add a provider/model target. Maximum ${MAX_FALLBACK_TARGETS} targets.`;
+      }
+      lines.push(padLine(`${marker}${selected ? t.accent(label) : label}${value}`, width));
+      if (selected) {
+        selectedFieldLine = lines.length - 1;
+        lines.push(padLine(`    ${t.dim(description)}`, width));
+        selectedDescLine = lines.length - 1;
+      }
+    }
+    if (start > 0 || end < rowCount) {
+      lines.push(padLine(t.dim(`${start > 0 ? "↑" : " "} rows ${start + 1}-${end} of ${rowCount} ${end < rowCount ? "↓" : " "}`), width));
+    }
+    lines.push(padLine("", width));
+    if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
+    else lines.push(padLine(t.muted(this.fallbackSummary()), width));
+    lines.push(padLine(t.dim(this.fallbackEditingIndex !== undefined ? "enter apply · esc cancel edit" : "enter edit/toggle · a add · x remove · K/J move · ctrl+s save · esc back"), width));
+    return [
+      boxTop(width, t),
+      ...lines.map((line, lineIndex) => frameLine(line, width, t, lineIndex === selectedFieldLine || lineIndex === selectedDescLine ? t.selectionBg : t.panelBg)),
+      boxBottom(width, t),
+    ];
+  }
+
+  private handleFallbackInput(data: string): void {
+    this.notice = undefined;
+    const targets = this.fallbackTargets();
+    const rowCount = targets.length + 2;
+    if (this.fallbackEditingIndex !== undefined) {
+      if (matchesKey(data, Key.escape)) {
+        this.fallbackEditingIndex = undefined;
+        this.input.setValue("");
+        return;
+      }
+      if (isConfirm(data)) {
+        const index = this.fallbackEditingIndex;
+        this.applyFallbackTargetEdit(index, this.input.getValue());
+        this.fallbackEditingIndex = undefined;
+        this.input.setValue("");
+        return;
+      }
+      this.input.handleInput(data);
+      return;
+    }
+    if (matchesKey(data, Key.escape)) {
+      this.formSubView = "fields";
+      return;
+    }
+    if (matchesKey(data, Key.ctrl("s"))) return this.saveDraft();
+    this.fallbackSelected = clampIndex(this.fallbackSelected, rowCount);
+    if (data === "a") return this.beginFallbackAdd();
+    if (data === "x") return this.removeSelectedFallbackTarget();
+    if (data === "K") return this.moveSelectedFallbackTarget(-1);
+    if (data === "J") return this.moveSelectedFallbackTarget(1);
+    if (isUp(data)) this.fallbackSelected = Math.max(0, this.fallbackSelected - 1);
+    else if (isDown(data)) this.fallbackSelected = Math.min(rowCount - 1, this.fallbackSelected + 1);
+    else if (isConfirm(data)) {
+      if (this.fallbackSelected === 0) {
+        if (!this.draft.fallback) this.draft.fallback = { enabled: true, targets: [] };
+        else this.draft.fallback.enabled = !this.draft.fallback.enabled;
+      } else if (this.fallbackSelected <= targets.length) {
+        this.beginFallbackTargetEdit(this.fallbackSelected - 1);
+      } else {
+        this.beginFallbackAdd();
+      }
+    }
+  }
+
+  private beginFallbackAdd(): void {
+    const targets = this.fallbackTargets();
+    if (targets.length >= MAX_FALLBACK_TARGETS) {
+      this.notice = { type: "error", message: `fallback.targets supports at most ${MAX_FALLBACK_TARGETS} targets` };
+      return;
+    }
+    this.fallbackSelected = targets.length + 1;
+    this.fallbackEditingIndex = targets.length;
+    this.input.setValue("");
+    this.input.focused = this.focused;
+  }
+
+  private beginFallbackTargetEdit(index: number): void {
+    const target = this.fallbackTargets()[index];
+    if (!target) return;
+    this.fallbackSelected = index + 1;
+    this.fallbackEditingIndex = index;
+    this.input.setValue(`${target.provider}/${target.model}`);
+    this.input.handleInput("\x1b[F");
+    this.input.focused = this.focused;
+  }
+
+  private applyFallbackTargetEdit(index: number, value: string): void {
+    const profileId = this.draft.id || "endpoint";
+    const targets = this.fallbackTargets().map((target) => ({ ...target }));
+    const trimmed = value.trim();
+    try {
+      if (!trimmed) throw new Error(`Profile ${profileId}: fallback target must use provider/model format`);
+      const parsed = normalizeFallbackConfig({ enabled: false, targets: [trimmed] }, profileId).targets[0]!;
+      const duplicate = targets.findIndex((target, targetIndex) => targetIndex !== index && target.provider === parsed.provider && target.model === parsed.model);
+      if (duplicate >= 0) throw new Error(`Profile ${profileId}: duplicate fallback target "${parsed.provider}/${parsed.model}"`);
+      if (index >= targets.length) {
+        if (targets.length >= MAX_FALLBACK_TARGETS) throw new Error(`Profile ${profileId}: fallback.targets supports at most ${MAX_FALLBACK_TARGETS} targets`);
+        targets.push(parsed);
+      } else {
+        targets[index] = parsed;
+      }
+      const normalized = normalizeFallbackConfig({ enabled: this.draft.fallback?.enabled ?? false, targets }, profileId);
+      this.draft.fallback = { enabled: normalized.enabled, targets: normalized.targets };
+      this.fallbackSelected = Math.min(index + 1, normalized.targets.length);
+    } catch (error) {
+      this.notice = { type: "error", message: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  private removeSelectedFallbackTarget(): void {
+    if (!this.draft.fallback) return;
+    const index = this.fallbackSelected - 1;
+    const targets = this.draft.fallback.targets;
+    if (index < 0 || index >= targets.length) return;
+    targets.splice(index, 1);
+    this.fallbackSelected = Math.min(index + 1, targets.length + 1);
+  }
+
+  private moveSelectedFallbackTarget(delta: number): void {
+    if (!this.draft.fallback) return;
+    const index = this.fallbackSelected - 1;
+    const targets = this.draft.fallback.targets;
+    if (index < 0 || index >= targets.length) return;
+    const nextIndex = index + delta;
+    if (nextIndex < 0 || nextIndex >= targets.length) return;
+    const [moved] = targets.splice(index, 1);
+    if (!moved) return;
+    targets.splice(nextIndex, 0, moved);
+    this.fallbackSelected = nextIndex + 1;
+  }
+
+  private renderCoordinatorForm(width: number): string[] {
+    const t = this.theme();
+    const inner = Math.max(20, width - 4);
+    const title = `Remote Coordinator · ${this.draft.originalId ?? this.draft.id}`;
+    const lines = [
+      padLine(t.accent(t.bold(title)), width),
+      padLine(t.muted("Coordinator-owned proxy for concurrency limits shared across machines or users."), width),
+      padLine("", width),
+    ];
+    this.coordinatorSelected = clampIndex(this.coordinatorSelected, COORDINATOR_FIELDS.length);
+    let selectedFieldLine = -1;
+    let selectedDescLine = -1;
+    for (let index = 0; index < COORDINATOR_FIELDS.length; index += 1) {
+      const field = COORDINATOR_FIELDS[index]!;
+      const selected = index === this.coordinatorSelected;
+      const marker = selected ? t.accent("→ ") : "  ";
+      const label = fitCell(coordinatorFieldLabel(field), 20);
+      let value: string;
+      if (selected && this.coordinatorEditingField === field) {
+        if (field === "token") {
+          this.tokenInput.focused = this.focused;
+          const typed = this.tokenInput.getValue().length;
+          value = typed > 0 ? "•".repeat(typed) : this.draft.queueCoordinator?.token ? "(blank keeps stored token)" : "(type token)";
+        } else {
+          this.input.focused = this.focused;
+          value = this.input.render(Math.max(10, inner - 24))[0] ?? "";
+        }
+      } else {
+        value = displayCoordinatorValue(this.draft, field);
+      }
+      lines.push(padLine(`${marker}${selected ? t.accent(label) : label}${value}`, width));
+      if (selected) {
+        selectedFieldLine = lines.length - 1;
+        lines.push(padLine(`    ${t.dim(coordinatorFieldDescription(field))}`, width));
+        selectedDescLine = lines.length - 1;
+      }
+    }
+    const coordinatorTransportIssue = remoteCoordinatorTransportIssue(this.draft);
+    lines.push(padLine("", width));
+    if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
+    else if (coordinatorTransportIssue) lines.push(padLine(t.warning(coordinatorTransportIssue), width));
+    else if (this.draft.queueCoordinatorMode !== "remote") {
+      lines.push(padLine(t.muted("Local scheduler selected. Switch Mode to Remote to save queue.coordinator settings."), width));
+    } else if (!this.draft.queueEnabled) {
+      lines.push(padLine(t.warning("Inactive · queue disabled — remote coordinator settings are saved but unused until the queue is enabled."), width));
+    } else {
+      lines.push(padLine(t.muted("Remote coordinator active · server-defined concurrency and retry limits; queueTimeoutMs still pads the client wait."), width));
+    }
+    lines.push(padLine(t.dim(this.coordinatorEditingField ? "enter apply · esc cancel edit" : "enter edit/toggle · ctrl+s save · esc back to queue"), width));
+    return [
+      boxTop(width, t),
+      ...lines.map((line, lineIndex) => frameLine(line, width, t, lineIndex === selectedFieldLine || lineIndex === selectedDescLine ? t.selectionBg : t.panelBg)),
+      boxBottom(width, t),
+    ];
+  }
+
+  private handleCoordinatorInput(data: string): void {
+    this.notice = undefined;
+    if (this.coordinatorEditingField) {
+      if (this.coordinatorEditingField === "token") {
+        if (matchesKey(data, Key.escape)) {
+          this.coordinatorEditingField = undefined;
+          this.tokenInput = new Input();
+          return;
+        }
+        if (isConfirm(data)) {
+          this.applyCoordinatorEdit("token", this.tokenInput.getValue());
+          this.coordinatorEditingField = undefined;
+          this.tokenInput = new Input();
+          return;
+        }
+        this.tokenInput.handleInput(data);
+        return;
+      }
+      if (matchesKey(data, Key.escape)) {
+        this.coordinatorEditingField = undefined;
+        this.input.setValue("");
+        return;
+      }
+      if (isConfirm(data)) {
+        const field = this.coordinatorEditingField;
+        this.applyCoordinatorEdit(field, this.input.getValue());
+        this.coordinatorEditingField = undefined;
+        this.input.setValue("");
+        return;
+      }
+      this.input.handleInput(data);
+      return;
+    }
+    if (matchesKey(data, Key.escape)) {
+      this.formSubView = "queue";
+      return;
+    }
+    if (matchesKey(data, Key.ctrl("s"))) return this.saveDraft();
+    this.coordinatorSelected = clampIndex(this.coordinatorSelected, COORDINATOR_FIELDS.length);
+    if (isUp(data)) this.coordinatorSelected = Math.max(0, this.coordinatorSelected - 1);
+    else if (isDown(data)) this.coordinatorSelected = Math.min(COORDINATOR_FIELDS.length - 1, this.coordinatorSelected + 1);
+    else if (isConfirm(data)) this.activateCoordinatorField(COORDINATOR_FIELDS[this.coordinatorSelected]!);
+  }
+
+  private activateCoordinatorField(field: CoordinatorField): void {
+    if (field === "mode") {
+      const next = this.draft.queueCoordinatorMode === "remote" ? "local" : "remote";
+      this.draft.queueCoordinatorMode = next;
+      this.draft.queueConfigured = true;
+      if (next === "remote" && !this.draft.queueCoordinator) {
+        this.draft.queueCoordinator = { url: "", routeId: "", token: "" };
+      }
+      return;
+    }
+    if (this.draft.queueCoordinatorMode !== "remote") {
+      this.notice = { type: "warning", message: "Switch Mode to Remote to edit coordinator settings." };
+      return;
+    }
+    this.coordinatorEditingField = field;
+    if (field === "token") {
+      // Fresh Input so token undo/yank history cannot leak into visible fields.
+      this.tokenInput = new Input();
+      this.tokenInput.focused = this.focused;
+      return;
+    }
+    this.input.setValue(editableCoordinatorValue(this.draft, field));
+    this.input.handleInput("\x1b[F");
+    this.input.focused = this.focused;
+  }
+
+  private applyCoordinatorEdit(field: CoordinatorField, value: string): void {
+    const trimmed = value.trim();
+    this.draft.queueConfigured = true;
+    const current = this.draft.queueCoordinator ?? { url: "", routeId: "", token: "" };
+    if (field === "url") {
+      this.draft.queueCoordinator = { ...current, url: trimmed };
+      return;
+    }
+    if (field === "routeId") {
+      this.draft.queueCoordinator = { ...current, routeId: trimmed };
+      return;
+    }
+    if (field === "caFile") {
+      const next = { ...current };
+      if (trimmed) next.caFile = trimmed;
+      else delete next.caFile;
+      this.draft.queueCoordinator = next;
+      return;
+    }
+    if (field === "token") {
+      if (trimmed) {
+        this.draft.queueCoordinator = { ...current, token: trimmed };
+      } else if (!current.token) {
+        this.notice = { type: "error", message: "queue.coordinator.token is required (supports $VAR / !command references)" };
+      }
     }
   }
 
@@ -1126,6 +1562,10 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   private queueSummary(): string {
     if (!this.draft.queueConfigured && !this.draft.queueEnabled) return "Off";
     if (!this.draft.queueEnabled) return "Off (configured)";
+    if (this.draft.queueCoordinatorMode === "remote") {
+      const route = this.draft.queueCoordinator?.routeId?.trim();
+      return `On · remote coordinator${route ? ` · route ${route}` : ""}`;
+    }
     return `On · ${this.draft.queueMaxConcurrent} active · ${this.draft.queueMaxQueueSize} queued · group ${this.draft.queueConcurrencyGroup.trim() || this.draft.id}`;
   }
 
@@ -1252,6 +1692,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     if (field === "queue") return this.queueSummary();
     if (field === "limits") return this.limitsSummary();
     if (field === "retry") return this.retryFieldSummary();
+    if (field === "fallback") return this.fallbackSummary();
     return this.draft.enabled ? "Yes" : "No";
   }
 
@@ -1373,6 +1814,104 @@ function compactEndpoint(baseUrl: string): string {
 }
 
 
+function remoteCoordinatorTransportIssue(draft: EndpointDraft): string | undefined {
+  if (draft.queueCoordinatorMode !== "remote" || !draft.api) return undefined;
+  const mode = queueTransportMode(draft.api);
+  if (mode === "proxy") return undefined;
+  if (!mode) return queueTransportDiagnostic(draft.api) ?? `Endpoint api "${draft.api}" is not a supported queue transport.`;
+  return `Endpoint api "${draft.api}" uses lease mode and cannot run through a remote coordinator. Pick a fetch-injectable proxy API or switch Remote Coordinator to Local.`;
+}
+
+function queueTransportIssue(draft: EndpointDraft): string | undefined {
+  if (!draft.queueEnabled || !draft.api) return undefined;
+  const unsupported = queueTransportDiagnostic(draft.api);
+  if (unsupported) return unsupported;
+  if (draft.queueCoordinatorMode === "remote" && queueTransportMode(draft.api) !== "proxy") {
+    return remoteCoordinatorTransportIssue(draft);
+  }
+  return undefined;
+}
+
+function isQueueServerManagedField(field: QueueField, remote: boolean): boolean {
+  return remote && QUEUE_REMOTE_SERVER_MANAGED.includes(field);
+}
+
+function safeCoordinatorUrl(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  try {
+    const url = new URL(trimmed);
+    return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return "(invalid URL)";
+  }
+}
+
+function coordinatorSummary(draft: EndpointDraft): string {
+  if (draft.queueCoordinatorMode !== "remote") return "Local scheduler";
+  const coordinator = draft.queueCoordinator;
+  const url = coordinator?.url ? safeCoordinatorUrl(coordinator.url) : "";
+  const route = coordinator?.routeId?.trim();
+  const state = draft.queueEnabled ? "" : " · inactive: queue disabled";
+  return `Remote · ${url || "URL required"} · ${route ? `route ${route}` : "incomplete"}${state}`;
+}
+
+function coordinatorFieldLabel(field: CoordinatorField): string {
+  const labels: Record<CoordinatorField, string> = {
+    mode: "Mode",
+    url: "Coordinator URL",
+    routeId: "Route ID",
+    token: "Client token",
+    caFile: "CA file",
+  };
+  return labels[field];
+}
+
+function coordinatorFieldDescription(field: CoordinatorField): string {
+  const descriptions: Record<CoordinatorField, string> = {
+    mode: "Local uses the shared daemon scheduler. Remote routes requests through the coordinator-owned proxy.",
+    url: "Coordinator base https URL; loopback http is allowed for local testing. Credentials go in the token, not the URL.",
+    routeId: "Coordinator-defined route id this endpoint maps to (1-64 letters, digits, dot, underscore or dash).",
+    token: "Blank keeps the stored token. Supports $VAR / !command references; the stored value is masked and never displayed.",
+    caFile: "Optional PEM CA file for a private or self-signed TLS certificate. Blank uses the system trust store.",
+  };
+  return descriptions[field];
+}
+
+function displayCoordinatorValue(draft: EndpointDraft, field: CoordinatorField): string {
+  const coordinator = draft.queueCoordinator;
+  switch (field) {
+    case "mode":
+      return draft.queueCoordinatorMode === "remote" ? "Remote" : "Local";
+    case "url":
+      return coordinator?.url ? safeCoordinatorUrl(coordinator.url) : "<required>";
+    case "routeId":
+      return coordinator?.routeId?.trim() || "<required>";
+    case "token":
+      return coordinator?.token ? "Configured · hidden" : "<required>";
+    case "caFile":
+      return coordinator?.caFile || "System trust store";
+  }
+}
+
+function editableCoordinatorValue(draft: EndpointDraft, field: CoordinatorField): string {
+  const coordinator = draft.queueCoordinator;
+  switch (field) {
+    case "url":
+      return coordinator?.url ?? "";
+    case "routeId":
+      return coordinator?.routeId ?? "";
+    case "caFile":
+      return coordinator?.caFile ?? "";
+    default:
+      return "";
+  }
+}
+
+function sectionTitleForField(field: FormField): string {
+  return FORM_SECTIONS.find((section) => section.fields.includes(field))?.title ?? "Connection";
+}
+
 function queueFieldLabel(field: QueueField): string {
   const labels: Record<QueueField, string> = {
     enabled: "Enable queue",
@@ -1384,6 +1923,7 @@ function queueFieldLabel(field: QueueField): string {
     retryOnBusy: "Retry on busy",
     maxRetries: "Max retries",
     retryDelayMs: "Retry delay ms",
+    coordinator: "Remote Coordinator",
   };
   return labels[field];
 }
@@ -1399,6 +1939,7 @@ function queueFieldDescription(field: QueueField): string {
     retryOnBusy: "Retry transient 429 concurrency/rate-limit responses with bounded attempts and jitter. Quota/billing errors are never retried.",
     maxRetries: "Maximum 429 retries per request. 0 disables automatic requeueing.",
     retryDelayMs: "Base retry delay for exponential backoff. Provider Retry-After headers win when present.",
+    coordinator: "Remote coordinator-owned proxy for cross-machine concurrency limits. Default is the local scheduler. Enter to edit.",
   };
   return descriptions[field];
 }
@@ -1423,6 +1964,8 @@ function displayQueueValue(draft: EndpointDraft, field: QueueField): string {
       return draft.queueMaxRetries;
     case "retryDelayMs":
       return draft.queueRetryDelayMs;
+    case "coordinator":
+      return coordinatorSummary(draft);
   }
 }
 
@@ -1578,6 +2121,7 @@ function fieldLabel(field: FormField): string {
     queue: "Queue & Concurrency",
     limits: "Request Limits",
     retry: "Automatic Retry",
+    fallback: "Provider Fallback",
     enabled: "Enabled",
   };
   return labels[field];
@@ -1601,6 +2145,7 @@ function fieldDescription(field: FormField): string {
     queue: "Optional cross-process concurrency limit and request queue. Enter to edit.",
     limits: "Request-body byte cap, warning thresholds and byte-aware auto-compaction. Enter to edit.",
     retry: "Same-provider retries for connection resets, timeouts and 5xx before output. Queue-enabled endpoints use the scheduler's 429 retry policy instead.",
+    fallback: "Ordered cross-provider fallback targets used only before any output starts. Enter to edit.",
     enabled: "Disabled profiles remain configured but are not registered.",
   };
   return descriptions[field];

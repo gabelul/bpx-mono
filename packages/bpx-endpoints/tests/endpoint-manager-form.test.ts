@@ -1,0 +1,133 @@
+import { describe, expect, it } from "vitest";
+import { EndpointManagerSessionOverlay, endpointDraftFromProfile, profileFromEndpointDraft } from "../src/endpoint-manager.js";
+import type { EndpointManagerData, EndpointManagerOperations, EndpointProfile, EndpointSaveResult } from "../src/types.js";
+
+function editableProfile(overrides: Partial<EndpointProfile> = {}): EndpointProfile {
+  return {
+    id: "p",
+    enabled: true,
+    name: "Profile",
+    api: "openai-completions",
+    baseUrl: "http://127.0.0.1:1/v1",
+    apiKey: "unused",
+    discovery: { mode: "manual", modelsPath: "/models", modelIds: ["m"] },
+    modelPolicy: { mode: "includeAll", exclude: [] },
+    ...overrides,
+  };
+}
+
+function makeOverlay(profile: EndpointProfile, onSave: (profile: EndpointProfile) => void): EndpointManagerSessionOverlay {
+  const data: EndpointManagerData = {
+    config: { version: 1, profiles: { p: profile } },
+    doctor: { issues: [] } as never,
+    runtimeApis: ["openai-completions"],
+  };
+  const operations = {
+    saveProfile: async (next: EndpointProfile): Promise<EndpointSaveResult> => {
+      onSave(next);
+      return {
+        data: { ...data, config: { version: 1, profiles: { [next.id]: next } } },
+        profileId: next.id,
+        modelCount: 1,
+      };
+    },
+  } as unknown as EndpointManagerOperations;
+  return new EndpointManagerSessionOverlay({
+    tui: { requestRender: () => undefined } as never,
+    data,
+    operations,
+    done: () => undefined,
+  });
+}
+
+describe("Endpoint Manager form preservation and navigation", () => {
+  it("preserves modelPolicy, parameter sources and modelOverrides through edit save", async () => {
+    const original = editableProfile({
+      modelPolicy: { mode: "includeOnly", include: ["m"] },
+      parameterSourceSelections: { m: "source-x" },
+      modelOverrides: { m: { contextWindow: 1234, maxTokens: 321, reasoning: false } },
+      fallback: { enabled: true, targets: [{ provider: "backup", model: "m2" }] },
+      retry: { enabled: true, maxRetries: 4, baseDelayMs: 5000 },
+    });
+    const draft = endpointDraftFromProfile(original);
+    draft.name = "Renamed";
+    const roundTripped = profileFromEndpointDraft(draft);
+    expect(roundTripped.name).toBe("Renamed");
+    expect(roundTripped.modelPolicy).toEqual(original.modelPolicy);
+    expect(roundTripped.parameterSourceSelections).toEqual(original.parameterSourceSelections);
+    expect(roundTripped.modelOverrides).toEqual(original.modelOverrides);
+
+    let savedProfile: EndpointProfile | undefined;
+    const overlay = makeOverlay(original, (profile) => { savedProfile = profile; });
+    overlay.handleInput("e");
+    // Rename via the first form field.
+    overlay.handleInput("\r");
+    for (let i = 0; i < 30; i++) overlay.handleInput("\x7f");
+    overlay.handleInput("Renamed UI");
+    overlay.handleInput("\r");
+    overlay.handleInput("\x13");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(savedProfile?.name).toBe("Renamed UI");
+    expect(savedProfile?.modelPolicy).toEqual(original.modelPolicy);
+    expect(savedProfile?.parameterSourceSelections).toEqual(original.parameterSourceSelections);
+    expect(savedProfile?.modelOverrides).toEqual(original.modelOverrides);
+  });
+
+  it("renders each section heading once on a tall terminal", () => {
+    const descriptor = Object.getOwnPropertyDescriptor(process.stdout, "rows");
+    Object.defineProperty(process.stdout, "rows", { value: 40, configurable: true });
+    try {
+      const overlay = makeOverlay(editableProfile(), () => undefined);
+      overlay.handleInput("e");
+      const lines = overlay.render(110);
+      const contents = lines.map((line) => line.replace(/^│\s*/, "").replace(/\s*│$/, "").trim());
+      for (const heading of ["Connection", "Models & Discovery", "Request Handling", "Status"]) {
+        expect(contents.filter((line) => line === heading), heading).toHaveLength(1);
+      }
+      const connectionIndex = contents.indexOf("Connection");
+      const modelsIndex = contents.indexOf("Models & Discovery");
+      expect(connectionIndex).toBeLessThan(modelsIndex);
+      const headersRow = contents.findIndex((line) => line.startsWith("Custom headers"));
+      expect(headersRow).toBeGreaterThan(connectionIndex);
+      expect(headersRow).toBeLessThan(modelsIndex);
+    } finally {
+      if (descriptor) Object.defineProperty(process.stdout, "rows", descriptor);
+      else delete (process.stdout as { rows?: number }).rows;
+    }
+  });
+
+  it("keeps the selected field visible while navigating a short terminal", () => {
+    const descriptor = Object.getOwnPropertyDescriptor(process.stdout, "rows");
+    Object.defineProperty(process.stdout, "rows", { value: 20, configurable: true });
+    try {
+      const overlay = makeOverlay(editableProfile(), () => undefined);
+      overlay.handleInput("e");
+      const seen = new Set<string>();
+      for (let step = 0; step < 30; step++) {
+        const view = overlay.render(70).join("\n");
+        expect(view).toMatch(/→ /);
+        const labels = [
+          "Display name",
+          "Endpoint ID",
+          "API protocol",
+          "Base URL",
+          "Authentication",
+          "Model discovery",
+          "Models path",
+          "Provider Fallback",
+          "Enabled",
+        ];
+        for (const label of labels) {
+          if (view.includes(`→ ${label}`)) seen.add(`→ ${label}`);
+        }
+        if (view.includes("→ Enabled")) break;
+        overlay.handleInput("j");
+      }
+      expect(seen.has("→ Provider Fallback")).toBe(true);
+      expect(seen.has("→ Enabled")).toBe(true);
+    } finally {
+      if (descriptor) Object.defineProperty(process.stdout, "rows", descriptor);
+      else delete (process.stdout as { rows?: number }).rows;
+    }
+  });
+});

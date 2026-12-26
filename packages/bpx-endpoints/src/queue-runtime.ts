@@ -99,7 +99,7 @@ async function createCoordinatorRuntimeForProfile(input: {
 	const coordinator = resolveEndpointQueueConfig(input.profile)?.coordinator;
 	if (!coordinator) throw new Error(`Profile ${input.profile.id} has no queue coordinator configured`);
 	const token = await resolveApiKey(coordinator.token, input.profile.id);
-	if (!token) throw new Error(`Profile ${input.profile.id}: coordinator token ${coordinator.token} resolved to an empty value`);
+	if (!token) throw new Error(`Profile ${input.profile.id}: coordinator token did not resolve to a non-empty value`);
 	let ca: string | undefined;
 	if (coordinator.caFile) {
 		const caPath = coordinator.caFile.startsWith("~/") ? join(homedir(), coordinator.caFile.slice(2)) : coordinator.caFile;

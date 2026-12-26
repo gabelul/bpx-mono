@@ -205,11 +205,17 @@ export interface EndpointDraft {
   queueRetryOnBusy: boolean;
   queueMaxRetries: string;
   queueRetryDelayMs: string;
-  /** Opaque round-trip fields preserved while editing unrelated form values. */
+  /** Draft coordinator mode; "remote" saves queueCoordinator, "local" omits it. */
+  queueCoordinatorMode: "local" | "remote";
+  /** Draft coordinator values; may be incomplete while editing. */
   queueCoordinator?: QueueCoordinatorConfig;
   fallback?: EndpointFallbackConfig;
   retry?: EndpointRetryConfig;
   requestLimits?: RequestLimitsConfig;
+  /** Preserved while editing endpoint form fields. */
+  modelPolicy?: EndpointProfile["modelPolicy"];
+  parameterSourceSelections?: EndpointProfile["parameterSourceSelections"];
+  modelOverrides?: EndpointProfile["modelOverrides"];
 }
 
 export interface EndpointManagerData {

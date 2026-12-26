@@ -167,7 +167,7 @@ export function detectQueueGroupConflicts(profiles: Iterable<Pick<EndpointProfil
 	return conflicts.sort((a, b) => a.group.localeCompare(b.group));
 }
 
-function normalizeCoordinator(value: unknown, profileId: string): QueueCoordinatorConfig | undefined {
+export function normalizeCoordinator(value: unknown, profileId: string): QueueCoordinatorConfig | undefined {
 	if (value === undefined) return undefined;
 	if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error(`Profile ${profileId}: queue.coordinator must be an object`);
 	const raw = value as Record<string, unknown>;
