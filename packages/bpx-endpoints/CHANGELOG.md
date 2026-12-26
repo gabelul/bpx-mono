@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.9.0](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.8.0...bpx-endpoints-v0.9.0) (2026-12-26)
+
+
+### Features
+
+* **endpoints:** pick fallback targets from registered providers ([27400b5](https://github.com/gabelul/bpx-mono/commit/27400b525faf5d335a8d05de66fca1d45f81685c))
+
+
+### Bug Fixes
+
+* **endpoints:** retry queued upstream connection failures ([9fc95f3](https://github.com/gabelul/bpx-mono/commit/9fc95f361866c334b956cdff2c34dc5d454ef7dd))
+
 ## [0.8.0](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.7.0...bpx-endpoints-v0.8.0) (2026-12-26)
 
 Endpoint failures rarely arrive at a convenient moment. A socket drops halfway through a long session, or a provider says its one stream is busy, and the run dies before you get an answer. Most of this release is about not throwing away the work that came before that.
