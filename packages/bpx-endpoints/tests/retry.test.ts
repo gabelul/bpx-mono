@@ -104,11 +104,18 @@ describe("provider failure classification", () => {
 		expect(isRetryableProviderFailure("billing problem")).toBe(false);
 		expect(isRetryableProviderFailure("context_length_exceeded")).toBe(false);
 		expect(isRetryableProviderFailure("bpx-endpoints request limit exceeded (request_too_large): 2 MB exceeds 1 MB cap")).toBe(false);
-		expect(isRetryableProviderFailure("429 stream is busy with another request")).toBe(false);
+		expect(isRetryableProviderFailure("429 stream is busy with another request")).toBe(true);
 		expect(isRetryableProviderFailure("429 service unavailable")).toBe(false);
 		expect(isRetryableProviderFailure("401 connection error")).toBe(false);
 		expect(isRetryableProviderFailure("400 connection error")).toBe(false);
 		expect(isRetryableProviderFailure("413 request timed out")).toBe(false);
+	});
+
+	it("recognizes OpenScale's agent-slot busy message as same-provider retryable and fallback-eligible", () => {
+		const message = "429 Every agent your Lite plan runs at once is busy, extra agent slots included. Retry shortly, or run more at once on a bigger plan: https://app.openscale.so/app/unlimited";
+		expect(isRetryableProviderFailure(message)).toBe(true);
+		expect(isTransientProviderFailure(message)).toBe(true);
+		expect(isRetryableProviderFailure("Every agent your Lite plan runs at once is busy")).toBe(true);
 	});
 
 	it("keeps 429s fallback-eligible and ignores aborted caller signals", () => {
@@ -151,6 +158,23 @@ describe("same-provider retry wrapper", () => {
 		const wrapped = createRetryingStreamSimple({ stream, maxRetries: 1, baseDelayMs: 0, sleep: async () => undefined });
 		const events = await collect(wrapped(modelFor("p", "m"), context) as never);
 		expect(calls()).toBe(2);
+		expect(events.at(-1)?.type).toBe("done");
+	});
+
+	it("retries OpenScale's agent-slot busy message after a backoff delay", async () => {
+		const { stream, calls } = failingThenSuccess("Every agent your Lite plan runs at once is busy, extra agent slots included. Retry shortly, or run more at once on a bigger plan: https://app.openscale.so/app/unlimited");
+		const delays: number[] = [];
+		const wrapped = createRetryingStreamSimple({
+			stream,
+			maxRetries: 1,
+			baseDelayMs: 50,
+			sleep: async (ms) => { delays.push(ms); },
+		});
+		const events = await collect(wrapped(modelFor("p", "m"), context) as never);
+		expect(calls()).toBe(2);
+		expect(delays).toHaveLength(1);
+		expect(delays[0]).toBeGreaterThan(0);
+		expect(delays[0]).toBeLessThanOrEqual(50);
 		expect(events.at(-1)?.type).toBe("done");
 	});
 
@@ -237,7 +261,7 @@ describe("same-provider retry wrapper", () => {
 			"bpx-endpoints request limit exceeded (request_too_large): 2 MB exceeds 1 MB cap",
 			"The operation was aborted",
 			"Request cancelled",
-			"429 stream is busy with another request",
+			"429 service unavailable",
 		];
 		for (const message of messages) {
 			let calls = 0;

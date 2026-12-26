@@ -9,6 +9,13 @@ describe("429 classification", () => {
 		expect(result.detail).toMatch(/stream is busy/i);
 	});
 
+	it("recognizes OpenScale agent-slot capacity errors as retryable concurrency busy", () => {
+		const message = "Every agent your Lite plan runs at once is busy, extra agent slots included. Retry shortly, or run more at once on a bigger plan: https://app.openscale.so/app/unlimited";
+		const result = classifyRateLimit(message);
+		expect(result.kind).toBe("concurrency_busy");
+		expect(result.retryable).toBe(true);
+	});
+
 	it("distinguishes transient rate limits from permanent quota/billing/auth errors", () => {
 		expect(classifyRateLimit("Rate limit exceeded, try again later")).toMatchObject({ kind: "rate_limit", retryable: true });
 		expect(classifyRateLimit("You have exceeded tokens per minute (TPM) limit")).toMatchObject({ kind: "tpm_limit", retryable: true });

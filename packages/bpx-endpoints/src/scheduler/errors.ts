@@ -20,6 +20,9 @@ const CONCURRENCY_PATTERNS: RegExp[] = [
 	/max(?:imum)?\s+(?:concurrent|parallel)\s+(?:streams?|requests?)/i,
 	/another\s+request\s+is\s+(?:already\s+)?(?:using|active|running)/i,
 	/stream\s+limit\s+reached/i,
+	/every\s+agent\b[^\n]*\bbusy\b/i,
+	/extra\s+agent\s+slots?/i,
+	/retry\s+shortly/i,
 ];
 
 const QUOTA_PATTERNS: RegExp[] = [

@@ -30,10 +30,14 @@ export function isTimeoutMessage(message: string): boolean {
 export function isRetryableProviderFailure(message: string, signal?: AbortSignal): boolean {
 	if (signal?.aborted || !message) return false;
 	if (isCancellationMessage(message)) return false;
-	// 429 handling belongs to the scheduler (Retry-After) or Pi's agent policy.
-	if (/\b429\b/.test(message)) return false;
 	if (PERMANENT_STATUS_PATTERN.test(message)) return false;
 	const classification = classifyRateLimit(message);
+	// Provider concurrency/capacity busy responses (including 429s such as
+	// OpenScale's "Every agent your Lite plan runs at once is busy") recover
+	// after a short backoff, so retry them on the same endpoint.
+	if (classification.kind === "concurrency_busy") return true;
+	// Other 429 handling belongs to the scheduler (Retry-After) or Pi's agent policy.
+	if (/\b429\b/.test(message)) return false;
 	if (classification.kind !== "unknown") return false;
 	if (PERMANENT_PATTERN.test(message)) return false;
 	return isTimeoutMessage(message) || CONNECTION_PATTERN.test(message) || SERVER_TRANSIENT_PATTERN.test(message);
