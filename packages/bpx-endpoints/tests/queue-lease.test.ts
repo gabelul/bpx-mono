@@ -386,6 +386,76 @@ describe("lease-mode scheduler transport", () => {
 		expect(status?.groups[0]?.stats.completed).toBe(1);
 	}, 20_000);
 
+	it("retries a connection failure reported before output and handles zero-delay regrant", async () => {
+		const agentDir = freshAgentDir();
+		const runtime = runtimeFor(agentDir, [route("conn-busy", { policy: policy({ maxRetries: 1, retryDelayMs: 0 }) })]);
+		const lease = await runtime.openLeaseForUrl(UPSTREAM, { model: "m" });
+		const leaseId = lease.currentLeaseId!;
+		const busy = await lease.reportBusy(
+			"Connection error.: ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()",
+		);
+		expect(busy.retried).toBe(true);
+		expect(busy.retries).toBe(1);
+		const grant = await lease.waitForGrant(3000);
+		expect(grant.leaseId).toBe(leaseId);
+		expect(grant.retries).toBe(1);
+		const activeStatus = await runtime.getStatus();
+		expect(activeStatus?.groups[0]?.stats.upstream429).toBe(0);
+		expect(activeStatus?.groups[0]?.stats.retried).toBe(1);
+		expect(activeStatus?.totals.active).toBe(1);
+		expect(activeStatus?.totals.waiting).toBe(0);
+		await lease.release("completed");
+		const status = await runtime.getStatus();
+		expect(status?.groups[0]?.stats.completed).toBe(1);
+	}, 20_000);
+
+	it("stream wrapper retries a pre-output connection failure and never retries an aborted error", async () => {
+		const agentDir = freshAgentDir();
+		const runtime = runtimeFor(agentDir, [route("conn-stream", { policy: policy({ maxRetries: 2, retryDelayMs: 10 }) })]);
+		let connectionAttempts = 0;
+		const connectionStreams = fakeStreams((stream, model) => {
+			connectionAttempts += 1;
+			setTimeout(() => {
+				if (connectionAttempts === 1) {
+					stream.push(errorEvent(model, "Connection error.: read ECONNRESET") as never);
+					stream.end();
+					return;
+				}
+				stream.push(textDelta("recovered") as never);
+				stream.push(doneEvent(model, "recovered"));
+				stream.end();
+			}, 5);
+		});
+		const streamSimple = createLeasedStreamSimple(runtime, "openai-codex-responses", "lease-test", 10_000, () => connectionStreams);
+		const recovered = await collect(streamSimple(modelFor(), { messages: [] } as unknown as Context) as AssistantMessageEventStream);
+		expect(connectionAttempts).toBe(2);
+		expect(recovered.events.some((event) => event.type === "text_delta" && event.delta === "recovered")).toBe(true);
+		let status = await runtime.getStatus();
+		expect(status?.groups[0]?.stats.upstream429).toBe(0);
+		expect(status?.groups[0]?.stats.retried).toBe(1);
+		expect(status?.groups[0]?.stats.completed).toBe(1);
+
+		const abortRuntime = runtimeFor(freshAgentDir(), [route("abort-stream", { policy: policy({ maxRetries: 2, retryDelayMs: 10 }) })]);
+		let abortAttempts = 0;
+		const abortStreams = fakeStreams((stream, model) => {
+			abortAttempts += 1;
+			setTimeout(() => {
+				stream.push({
+					type: "error",
+					reason: "aborted",
+					error: { ...fakeMessage(model), stopReason: "aborted", errorMessage: "Connection error.: read ECONNRESET" },
+				} as never);
+				stream.end();
+			}, 5);
+		});
+		const abortSimple = createLeasedStreamSimple(abortRuntime, "openai-codex-responses", "lease-test", 10_000, () => abortStreams);
+		const aborted = await collect(abortSimple(modelFor(), { messages: [] } as unknown as Context) as AssistantMessageEventStream);
+		expect(abortAttempts).toBe(1);
+		expect(aborted.events.some((event) => event.type === "error")).toBe(true);
+		status = await abortRuntime.getStatus();
+		expect(status?.groups[0]?.stats.retried).toBe(0);
+	}, 20_000);
+
 	it("stream wrapper aborts the native stream when the scheduler cancels the lease", async () => {
 		const agentDir = freshAgentDir();
 		const runtime = runtimeFor(agentDir, [route("cancel-stream")]);

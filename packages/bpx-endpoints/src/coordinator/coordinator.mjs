@@ -407,11 +407,24 @@ var SchedulerEngine = class {
   markUpstream429(entryId, input) {
     const entry = this.requests.get(entryId);
     if (!entry || entry.finished) return { retried: false, retries: 0 };
+    entry.group.stats.upstream429 += 1;
+    return this.requeueUpstreamEntry(entry, input.classification.retryable, input.retryAfterMs);
+  }
+  /**
+   * Connection failure before any upstream response/output started. Shares
+   * the same retry budget, backoff and group cooldown as 429 requeues, but
+   * does not count as a 429 in stats.
+   */
+  markUpstreamConnectionFailure(entryId) {
+    const entry = this.requests.get(entryId);
+    if (!entry || entry.finished) return { retried: false, retries: 0 };
+    return this.requeueUpstreamEntry(entry, true, void 0);
+  }
+  requeueUpstreamEntry(entry, classificationRetryable, retryAfterMs) {
+    if (entry.state !== "active" || entry.canceling) return { retried: false, retries: entry.retries };
     const group = entry.group;
-    group.stats.upstream429 += 1;
-    if (entry.state !== "active") return { retried: false, retries: entry.retries };
     const policy = group.policy;
-    const retryable = input.classification.retryable && policy.retryOnBusy && entry.retries < policy.maxRetries;
+    const retryable = classificationRetryable && policy.retryOnBusy && entry.retries < policy.maxRetries;
     if (!retryable) return { retried: false, retries: entry.retries };
     const now = this.now();
     group.active.delete(entry.id);
@@ -420,7 +433,7 @@ var SchedulerEngine = class {
     entry.dispatchAt = void 0;
     entry.queuedAt = now;
     group.stats.retried += 1;
-    const delayMs = input.retryAfterMs !== void 0 ? Math.max(0, Math.ceil(input.retryAfterMs)) : this.backoffDelay(policy, entry.retries);
+    const delayMs = retryAfterMs !== void 0 ? Math.max(0, Math.ceil(retryAfterMs)) : this.backoffDelay(policy, entry.retries);
     group.cooldownUntil = Math.max(group.cooldownUntil, now + delayMs);
     group.waiting.unshift(entry);
     this.prependLane(group, entry);
@@ -923,6 +936,55 @@ function classifyRateLimit(body, headers = {}) {
   const retryable = parseRetryAfterMs(headers) !== void 0;
   return { kind: "unknown", retryable, detail };
 }
+var RETRYABLE_CONNECTION_CODES = /* @__PURE__ */ new Set(["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "ENOTFOUND"]);
+var CONNECTION_TEXT_PATTERNS = [
+  /\bECONNRESET\b/i,
+  /\bECONNREFUSED\b/i,
+  /\bETIMEDOUT\b/i,
+  /\bEPIPE\b/i,
+  /\bEAI_AGAIN\b/i,
+  /\bENOTFOUND\b/i,
+  /socket hang up/i,
+  /connection (?:error|reset|refused|closed unexpectedly|lost)\b/i,
+  /network (?:error|reset|unreachable)\b/i
+];
+var NON_RETRYABLE_TRANSPORT_TEXT = [
+  /operation (?:was )?aborted/i,
+  /request (?:was )?aborted/i,
+  /\bABORT_ERR\b/i,
+  /certificate|self[- ]signed|\bCERT_[A-Z_]+\b|\bERR_TLS_/i,
+  /invalid url|\bERR_INVALID_URL\b|malformed url/i
+];
+function isRetryableUpstreamConnectionError(input) {
+  let code;
+  let name = "";
+  let message = "";
+  if (typeof input === "string") {
+    message = input;
+  } else if (input instanceof Error) {
+    message = input.message;
+    name = input.name;
+    const rawCode = input.code;
+    if (typeof rawCode === "string" && rawCode) code = rawCode.toUpperCase();
+  } else if (input && typeof input === "object") {
+    const record = input;
+    if (typeof record.message === "string") message = record.message;
+    if (typeof record.name === "string") name = record.name;
+    if (typeof record.code === "string" && record.code) code = record.code.toUpperCase();
+  }
+  if (name === "AbortError") return false;
+  if (NON_RETRYABLE_TRANSPORT_TEXT.some((pattern) => pattern.test(message))) return false;
+  if (message) {
+    const limit = classifyRateLimit(message);
+    if (limit.kind === "billing" || limit.kind === "quota" || limit.kind === "auth") return false;
+  }
+  if (code) {
+    if (NON_RETRYABLE_TRANSPORT_TEXT.some((pattern) => pattern.test(code))) return false;
+    if (RETRYABLE_CONNECTION_CODES.has(code)) return true;
+  }
+  if (!message) return false;
+  return CONNECTION_TEXT_PATTERNS.some((pattern) => pattern.test(message));
+}
 
 // src/coordinator/server.ts
 var MAX_BODY_BYTES = 128 * 1024 * 1024;
@@ -1281,13 +1343,26 @@ async function dispatchUpstream(entry, ctx, req, res, route, upstreamPath, query
   ctx.upstreamTimer.unref?.();
   const onAbort = () => upstreamReq.destroy();
   attemptAbort.signal.addEventListener("abort", onAbort, { once: true });
-  upstreamReq.on("error", () => {
+  upstreamReq.on("error", (error) => {
     if (ctx.finished) return;
+    if (ctx.currentAbort !== attemptAbort) return;
     if (ctx.clientClosed || attemptAbort.signal.aborted) {
       ctx.finished = true;
       cleanupProxyContext(entry.id, ctx, state.bodies);
       state.engine.complete(entry.id, "canceled");
       return;
+    }
+    if (entry.state === "active" && !entry.finished && !entry.canceling && !ctx.clientClosed && !ctx.headersSent && !ctx.upstreamRes && !res.headersSent && !res.writableEnded && isRetryableUpstreamConnectionError(error)) {
+      if (ctx.upstreamTimer) {
+        clearTimeout(ctx.upstreamTimer);
+        ctx.upstreamTimer = void 0;
+      }
+      if (ctx.currentAbort === attemptAbort) ctx.currentAbort = void 0;
+      if (ctx.upstreamReq === upstreamReq) ctx.upstreamReq = void 0;
+      ctx.upstreamRes = void 0;
+      attemptAbort.signal.removeEventListener("abort", onAbort);
+      const decision = state.engine.markUpstreamConnectionFailure(entry.id);
+      if (decision.retried) return;
     }
     ctx.finished = true;
     cleanupProxyContext(entry.id, ctx, state.bodies);
@@ -1318,15 +1393,13 @@ async function handleUpstreamResponse(entry, ctx, res, upstreamRes, upstreamReq,
     if (ctx.finished || ctx.clientClosed || entry.finished) return;
     const classification = classifyRateLimit(collected.toString("utf8"), upstreamRes.headers);
     const retryAfterMs = parseRetryAfterMs(upstreamRes.headers);
+    if (ctx.upstreamTimer) clearTimeout(ctx.upstreamTimer);
+    ctx.upstreamTimer = void 0;
+    ctx.currentAbort = void 0;
+    ctx.upstreamReq = void 0;
+    ctx.upstreamRes = void 0;
     const decision = state.engine.markUpstream429(entry.id, { classification, retryAfterMs });
-    if (decision.retried) {
-      if (ctx.upstreamTimer) clearTimeout(ctx.upstreamTimer);
-      ctx.upstreamTimer = void 0;
-      ctx.currentAbort = void 0;
-      ctx.upstreamReq = void 0;
-      ctx.upstreamRes = void 0;
-      return;
-    }
+    if (decision.retried) return;
     if (ctx.finished || ctx.clientClosed || res.headersSent || res.writableEnded) return;
     const responseHeaders2 = filterResponseHeaders(upstreamRes.headers);
     responseHeaders2["content-length"] = String(collected.length);

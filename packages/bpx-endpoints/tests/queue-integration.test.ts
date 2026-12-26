@@ -930,6 +930,174 @@ describe("cross-process queue integration", () => {
 		expect(status?.groups[0]?.stats.waitSamples).toBe(1);
 	}, 30_000);
 
+	it("upstream ECONNRESET before headers is retried immediately with the same body", async () => {
+		let calls = 0;
+		const upstream = await mockUpstream({
+			handler: async (ctx) => {
+				calls += 1;
+				if (calls === 1) {
+					ctx.req.socket.destroy();
+					return;
+				}
+				ctx.sendJson(200, { ok: true, attempt: calls, bodySha256: ctx.record.bodySha256 });
+			},
+		});
+		const agentDir = freshAgentDir();
+		const runtime = createRuntime(agentDir, [
+			route("reset-retry", upstream.baseUrl, {
+				policy: testPolicy({ maxConcurrent: 1, retryOnBusy: true, maxRetries: 1, retryDelayMs: 0, queueTimeoutMs: 8000 }),
+			}),
+		]);
+		const result = await requestThrough(runtime, `${upstream.baseUrl}/chat/completions`, {
+			model: "reset-model",
+			body: JSON.stringify({ model: "reset-model", messages: [{ role: "user", content: "same body" }] }),
+		});
+		expect(result.status).toBe(200);
+		expect(result.json).toMatchObject({ ok: true, attempt: 2 });
+		expect(upstream.stats.totalRequests).toBe(2);
+		expect(upstream.stats.requests[0]?.bodySha256).toBe(upstream.stats.requests[1]?.bodySha256);
+		expect(upstream.stats.requests[0]?.bodyLength).toBeGreaterThan(0);
+		const status = await runtime.getStatus();
+		expect(status?.groups[0]?.stats.upstream429).toBe(0);
+		expect(status?.groups[0]?.stats.retried).toBe(1);
+		expect(status?.groups[0]?.stats.completed).toBe(1);
+		expect(status?.totals.active).toBe(0);
+	}, 20_000);
+
+	it("persistent upstream resets exhaust maxRetries and surface the 502 after 1 + maxRetries attempts", async () => {
+		const upstream = await mockUpstream({
+			handler: async (ctx) => {
+				ctx.req.socket.destroy();
+			},
+		});
+		const agentDir = freshAgentDir();
+		const runtime = createRuntime(agentDir, [
+			route("reset-fail", upstream.baseUrl, {
+				policy: testPolicy({ maxConcurrent: 1, retryOnBusy: true, maxRetries: 2, retryDelayMs: 0, queueTimeoutMs: 8000 }),
+			}),
+		]);
+		const result = await requestThrough(runtime, `${upstream.baseUrl}/chat/completions`, { model: "reset-model" });
+		expect(result.status).toBe(502);
+		expect(result.json).toMatchObject({ error: { type: "upstream_error" } });
+		expect(String((result.json?.error as { message?: string } | undefined)?.message)).toContain("upstream connection failed");
+		expect(upstream.stats.totalRequests).toBe(3);
+		const status = await runtime.getStatus();
+		expect(status?.groups[0]?.stats.upstream429).toBe(0);
+		expect(status?.groups[0]?.stats.retried).toBe(2);
+		expect(status?.groups[0]?.stats.failed).toBe(1);
+		expect(status?.totals.active).toBe(0);
+		expect(status?.totals.waiting).toBe(0);
+	}, 20_000);
+
+	it.each([
+		["retryOnBusy false", { retryOnBusy: false, maxRetries: 3, retryDelayMs: 0 }],
+		["maxRetries 0", { retryOnBusy: true, maxRetries: 0, retryDelayMs: 0 }],
+	] as const)("disabled retries (%s) produce one upstream attempt and then a 502", async (_label, overrides) => {
+		const upstream = await mockUpstream({
+			handler: async (ctx) => {
+				ctx.req.socket.destroy();
+			},
+		});
+		const agentDir = freshAgentDir();
+		const runtime = createRuntime(agentDir, [
+			route("reset-off", upstream.baseUrl, {
+				policy: testPolicy({ maxConcurrent: 1, ...overrides }),
+			}),
+		]);
+		const result = await requestThrough(runtime, `${upstream.baseUrl}/chat/completions`, { model: "off" });
+		expect(result.status).toBe(502);
+		expect(result.json).toMatchObject({ error: { type: "upstream_error" } });
+		expect(upstream.stats.totalRequests).toBe(1);
+		const status = await runtime.getStatus();
+		expect(status?.groups[0]?.stats.upstream429).toBe(0);
+		expect(status?.groups[0]?.stats.retried).toBe(0);
+		expect(status?.groups[0]?.stats.failed).toBe(1);
+		expect(status?.totals.active).toBe(0);
+		expect(status?.totals.waiting).toBe(0);
+	}, 20_000);
+
+	it("a 429 followed by a reset consumes the same retry budget", async () => {
+		let calls = 0;
+		const upstream = await mockUpstream({
+			handler: async (ctx) => {
+				calls += 1;
+				if (calls === 1) {
+					ctx.sendJson(429, { message: "Your stream is busy with another request.", type: "invalid_request_error", code: 429 }, { "retry-after": "0" });
+					return;
+				}
+				ctx.req.socket.destroy();
+			},
+		});
+		const agentDir = freshAgentDir();
+		const runtime = createRuntime(agentDir, [
+			route("mixed-retry", upstream.baseUrl, {
+				policy: testPolicy({ maxConcurrent: 1, retryOnBusy: true, maxRetries: 1, retryDelayMs: 0, queueTimeoutMs: 8000 }),
+			}),
+		]);
+		const result = await requestThrough(runtime, `${upstream.baseUrl}/chat/completions`, { model: "mixed" });
+		expect(result.status).toBe(502);
+		expect(upstream.stats.totalRequests).toBe(2);
+		const status = await runtime.getStatus();
+		expect(status?.groups[0]?.stats.upstream429).toBe(1);
+		expect(status?.groups[0]?.stats.retried).toBe(1);
+		expect(status?.groups[0]?.stats.failed).toBe(1);
+	}, 20_000);
+
+	it("client cancellation during retry backoff prevents redispatch", async () => {
+		const upstream = await mockUpstream({
+			handler: async (ctx) => {
+				ctx.req.socket.destroy();
+			},
+		});
+		const agentDir = freshAgentDir();
+		const runtime = createRuntime(agentDir, [
+			route("cancel-backoff", upstream.baseUrl, {
+				policy: testPolicy({ maxConcurrent: 1, retryOnBusy: true, maxRetries: 1, retryDelayMs: 500, queueTimeoutMs: 8000 }),
+			}),
+		]);
+		const controller = new AbortController();
+		const pending = requestThrough(runtime, `${upstream.baseUrl}/chat/completions`, { model: "cancel", signal: controller.signal });
+		await waitFor(() => upstream.stats.totalRequests === 1, 3000, "first upstream attempt");
+		await waitFor(async () => (await runtime.getStatus())?.totals.waiting === 1, 3000, "retry waiting in cooldown");
+		controller.abort();
+		await pending.catch(() => undefined);
+		await waitFor(async () => (await runtime.getStatus())?.totals.waiting === 0, 3000, "canceled retry removed");
+		await sleep(600);
+		expect(upstream.stats.totalRequests).toBe(1);
+		const status = await runtime.getStatus();
+		expect(status?.groups[0]?.stats.canceled).toBe(1);
+		expect(status?.groups[0]?.stats.retried).toBe(1);
+	}, 20_000);
+
+	it("a reset after SSE headers/content releases the slot and never replays", async () => {
+		const upstream = await mockUpstream({
+			handler: async (ctx) => {
+				ctx.res.writeHead(200, { "content-type": "text/event-stream" });
+				ctx.res.write('data: {"partial":true}\n\n');
+				await sleep(40);
+				ctx.res.destroy();
+			},
+		});
+		const agentDir = freshAgentDir();
+		const runtime = createRuntime(agentDir, [
+			route("stream-reset", upstream.baseUrl, {
+				policy: testPolicy({ maxConcurrent: 1, retryOnBusy: true, maxRetries: 2, retryDelayMs: 0 }),
+			}),
+		]);
+		const fetchFn = runtime.createFetch({ model: "stream-model" });
+		try {
+			const broken = await fetchFn(`${upstream.baseUrl}/chat/completions`, { method: "POST", body: JSON.stringify({ model: "stream-model" }) });
+			await broken.text();
+		} catch {
+			// stream failure is expected
+		}
+		await waitFor(async () => (await runtime.getStatus())?.totals.active === 0, 3000, "slot released after stream reset");
+		expect(upstream.stats.totalRequests).toBe(1);
+		const status = await runtime.getStatus();
+		expect(status?.groups[0]?.stats.retried).toBe(0);
+		expect(status?.groups[0]?.stats.failed).toBe(1);
+	}, 20_000);
+
 	it("daemon shuts down after configured inactivity when idle, not while active", async () => {
 		const upstream = await mockUpstream({ delayMs: 40 });
 		const agentDir = freshAgentDir();

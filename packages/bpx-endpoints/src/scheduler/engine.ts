@@ -247,11 +247,30 @@ export class SchedulerEngine {
 	): { retried: boolean; retries: number; delayMs?: number } {
 		const entry = this.requests.get(entryId);
 		if (!entry || entry.finished) return { retried: false, retries: 0 };
+		entry.group.stats.upstream429 += 1;
+		return this.requeueUpstreamEntry(entry, input.classification.retryable, input.retryAfterMs);
+	}
+
+	/**
+	 * Connection failure before any upstream response/output started. Shares
+	 * the same retry budget, backoff and group cooldown as 429 requeues, but
+	 * does not count as a 429 in stats.
+	 */
+	markUpstreamConnectionFailure(entryId: string): { retried: boolean; retries: number; delayMs?: number } {
+		const entry = this.requests.get(entryId);
+		if (!entry || entry.finished) return { retried: false, retries: 0 };
+		return this.requeueUpstreamEntry(entry, true, undefined);
+	}
+
+	private requeueUpstreamEntry(
+		entry: RequestRecord,
+		classificationRetryable: boolean,
+		retryAfterMs?: number,
+	): { retried: boolean; retries: number; delayMs?: number } {
+		if (entry.state !== "active" || entry.canceling) return { retried: false, retries: entry.retries };
 		const group = entry.group;
-		group.stats.upstream429 += 1;
-		if (entry.state !== "active") return { retried: false, retries: entry.retries };
 		const policy = group.policy;
-		const retryable = input.classification.retryable && policy.retryOnBusy && entry.retries < policy.maxRetries;
+		const retryable = classificationRetryable && policy.retryOnBusy && entry.retries < policy.maxRetries;
 		if (!retryable) return { retried: false, retries: entry.retries };
 		const now = this.now();
 		group.active.delete(entry.id);
@@ -260,8 +279,7 @@ export class SchedulerEngine {
 		entry.dispatchAt = undefined;
 		entry.queuedAt = now;
 		group.stats.retried += 1;
-		const delayMs =
-			input.retryAfterMs !== undefined ? Math.max(0, Math.ceil(input.retryAfterMs)) : this.backoffDelay(policy, entry.retries);
+		const delayMs = retryAfterMs !== undefined ? Math.max(0, Math.ceil(retryAfterMs)) : this.backoffDelay(policy, entry.retries);
 		group.cooldownUntil = Math.max(group.cooldownUntil, now + delayMs);
 		// Requeue at the front so a request that already waited gets its slot
 		// before late arrivals, while cooldown keeps the whole group quiet. In

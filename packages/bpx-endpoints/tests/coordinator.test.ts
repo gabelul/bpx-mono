@@ -142,6 +142,51 @@ describe("coordinator-owned proxy", () => {
 		expect(JSON.stringify(request.headers)).not.toContain("alice-token");
 	}, 30_000);
 
+	it("retries a pre-header upstream socket reset for a coordinator route", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "bpx-coord-retry-"));
+		dirs.push(dir);
+		const { certFile, keyFile } = makeTls(dir);
+		let calls = 0;
+		const upstream = await startMockUpstream({
+			handler: async (ctx) => {
+				calls += 1;
+				if (calls === 1) {
+					ctx.req.socket.destroy();
+					return;
+				}
+				ctx.sendJson(200, { ok: true, attempt: calls, bodySha256: ctx.record.bodySha256 });
+			},
+		});
+		mocks.push(upstream);
+		const config = coordinatorConfig(upstream.baseUrl, certFile, keyFile, [
+			{
+				id: "retry-route",
+				upstreamBaseUrl: upstream.baseUrl,
+				groupId: "g-retry",
+				allowedPaths: ["/v1/chat/completions"],
+				policy: { maxConcurrent: 1, maxQueueSize: 16, queueTimeoutMs: 10_000, strategy: "fifo", retryOnBusy: true, maxRetries: 1, retryDelayMs: 0 },
+			},
+		]);
+		const handle = await startCoordinator(config);
+		handles.push(handle);
+		const ca = (await import("node:fs")).readFileSync(certFile, "utf8");
+		const admin = runtimeFor(handle, ca, "admin-token-1234567890", upstream.baseUrl, "admin", "retry-route");
+		await admin.ensureReady();
+		const response = await admin.createFetch({ model: "remote-model" })(`${upstream.baseUrl}/chat/completions`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ model: "remote-model" }),
+		});
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({ ok: true, attempt: 2 });
+		expect(upstream.stats.totalRequests).toBe(2);
+		expect(upstream.stats.requests[0]?.bodySha256).toBe(upstream.stats.requests[1]?.bodySha256);
+		const group = handle.engine.snapshot().groups.find((item) => item.id === "g-retry");
+		expect(group?.stats.upstream429).toBe(0);
+		expect(group?.stats.retried).toBe(1);
+		expect(group?.stats.completed).toBe(1);
+	}, 20_000);
+
 	it("enforces client tokens, route/group ACLs and admin-only status", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "bpx-coord-acl-"));
 		dirs.push(dir);

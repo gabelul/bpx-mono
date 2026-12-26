@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyRateLimit, parseRetryAfterMs } from "../src/scheduler/errors.js";
+import { classifyRateLimit, isRetryableUpstreamConnectionError, parseRetryAfterMs } from "../src/scheduler/errors.js";
 
 describe("429 classification", () => {
 	it("recognizes Baudwell's stream-busy concurrency error as retryable", () => {
@@ -50,5 +50,40 @@ describe("Retry-After parsing", () => {
 		const now = Date.parse("2026-01-01T00:00:00Z");
 		expect(parseRetryAfterMs({ "retry-after": "Thu, 01 Jan 2026 00:00:07 GMT" }, now)).toBe(7000);
 		expect(parseRetryAfterMs({})).toBeUndefined();
+	});
+});
+
+describe("connection failure classification", () => {
+	it("accepts Node connection error codes and socket-reset wording", () => {
+		for (const code of ["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "ENOTFOUND"]) {
+			const error = Object.assign(new Error(`connect failed (${code})`), { code });
+			expect(isRetryableUpstreamConnectionError(error), code).toBe(true);
+		}
+		expect(isRetryableUpstreamConnectionError("read ECONNRESET")).toBe(true);
+		expect(isRetryableUpstreamConnectionError("socket hang up")).toBe(true);
+		expect(
+			isRetryableUpstreamConnectionError(
+				"Connection error.: ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()",
+			),
+		).toBe(true);
+	});
+
+	it("rejects aborts, certificate failures, malformed URLs and permanent provider errors", () => {
+		expect(isRetryableUpstreamConnectionError("The operation was aborted")).toBe(false);
+		expect(isRetryableUpstreamConnectionError("Request was aborted")).toBe(false);
+		const cert = Object.assign(new Error("certificate has expired"), { code: "CERT_HAS_EXPIRED" });
+		expect(isRetryableUpstreamConnectionError(cert)).toBe(false);
+		const invalid = Object.assign(new Error("Invalid URL"), { code: "ERR_INVALID_URL" });
+		expect(isRetryableUpstreamConnectionError(invalid)).toBe(false);
+		expect(isRetryableUpstreamConnectionError("Insufficient quota after ECONNRESET")).toBe(false);
+		expect(isRetryableUpstreamConnectionError("Invalid API key")).toBe(false);
+		expect(isRetryableUpstreamConnectionError("Something odd happened")).toBe(false);
+		expect(isRetryableUpstreamConnectionError(Object.assign(new Error("Invalid API key"), { code: "ECONNRESET" }))).toBe(false);
+		expect(isRetryableUpstreamConnectionError(Object.assign(new Error("ECONNRESET"), { name: "AbortError" }))).toBe(false);
+	});
+
+	it("falls back to message wording for unrecognized transport codes", () => {
+		expect(isRetryableUpstreamConnectionError(Object.assign(new Error("socket hang up"), { code: "ERR_STREAM_CLOSED" }))).toBe(true);
+		expect(isRetryableUpstreamConnectionError(Object.assign(new Error("read ECONNRESET"), { code: "SOME_WRAPPER_CODE" }))).toBe(true);
 	});
 });

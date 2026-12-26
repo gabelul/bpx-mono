@@ -112,7 +112,7 @@ The optional queue makes the limit real across the whole machine.
 }
 ```
 
-Defaults when `queue.enabled` is true: `maxConcurrent: 1`, `maxQueueSize: 64`, `queueTimeoutMs: 600000` (10 minutes), `strategy: "fifo"`, `concurrencyGroup` = the endpoint id, `retryOnBusy: true`, `maxRetries: 3`, `retryDelayMs: 5000`. `strategy` accepts `"fifo"` or `"round-robin"`. A profile without a `queue` block behaves exactly as it did before — no daemon, no wrapper, no queue.
+Defaults when `queue.enabled` is true: `maxConcurrent: 1`, `maxQueueSize: 64`, `queueTimeoutMs: 600000` (10 minutes), `strategy: "fifo"`, `concurrencyGroup` = the endpoint id, `retryOnBusy: true`, `maxRetries: 3`, `retryDelayMs: 5000` (`retryOnBusy` enables both 429 and pre-header connection-failure retries). `strategy` accepts `"fifo"` or `"round-robin"`. A profile without a `queue` block behaves exactly as it did before — no daemon, no wrapper, no queue.
 
 ### How it works
 
@@ -128,7 +128,7 @@ Provider registration is where the queue gets wired in. The managed config, `mod
 
 Older pi-ai builds (0.80.x) ignore a custom `fetch` option and call `globalThis.fetch` directly; the hook runs those streams inside an `AsyncLocalStorage` scope that redirects only calls made by that queued provider stream, so the same implementation works on pi 0.80+ and current pi releases. Loopback proxy traffic itself uses `node:http`, not undici, so Pi's default 5-minute HTTP idle timeout can't kill a request that is legitimately waiting in the local queue. The adapter timeout passed into the provider is extended by `queueTimeoutMs` for the same reason; local waiting is governed by the queue timeout.
 
-A slot is acquired before the request body is read and released only when the upstream response finishes completely — headers, body and the end of an SSE stream. A client abort or disconnect (including a killed Pi process) closes the proxy connection, which aborts the upstream request and frees the slot; a queued request canceled before dispatch never reaches the provider. Streaming is piped with backpressure, never buffered whole. Only requests that hold an active slot buffer their body (so a 429 can be replayed); waiting requests stay paused in the client socket. Exception: a profile with a `requestLimits` byte cap rejects a declared `Content-Length` over the cap with `413 payload_too_large` before queue admission, without holding a slot or waiting in line; chunked uploads without a declared length are bounded while streaming at dispatch. The default active-body cap is 128 MB per request; override with `BPX_SCHEDULER_MAX_BODY_BYTES` for larger multimodal bodies.
+A slot is acquired before the request body is read and released only when the upstream response finishes completely — headers, body and the end of an SSE stream. A client abort or disconnect (including a killed Pi process) closes the proxy connection, which aborts the upstream request and frees the slot; a queued request canceled before dispatch never reaches the provider. Streaming is piped with backpressure, never buffered whole. Only requests that hold an active slot buffer their body (so a 429 or a pre-header connection failure can be replayed with the same payload); waiting requests stay paused in the client socket. Exception: a profile with a `requestLimits` byte cap rejects a declared `Content-Length` over the cap with `413 payload_too_large` before queue admission, without holding a slot or waiting in line; chunked uploads without a declared length are bounded while streaming at dispatch. The default active-body cap is 128 MB per request; override with `BPX_SCHEDULER_MAX_BODY_BYTES` for larger multimodal bodies.
 
 ### Concurrency groups
 
@@ -138,22 +138,27 @@ If two enabled profiles share a group but disagree on settings, nothing silently
 
 ### Scheduling strategies
 
-- **`fifo`** (default): waiting requests dispatch in arrival order. A 429 retry returns to the front of the waiting queue after the group cooldown.
-- **`round-robin`**: waiting requests are grouped into lanes by session id (falling back to client PID, then a single anonymous lane). Each lane gets a turn, while requests inside one lane stay FIFO. A 429 retry returns its lane to the front after the cooldown. Lane identity is best-effort metadata from the client — in-process subagents that share a session id share one lane.
+- **`fifo`** (default): waiting requests dispatch in arrival order. A 429 or connection-failure retry returns to the front of the waiting queue after the group cooldown.
+- **`round-robin`**: waiting requests are grouped into lanes by session id (falling back to client PID, then a single anonymous lane). Each lane gets a turn, while requests inside one lane stay FIFO. A 429 or connection-failure retry returns its lane to the front after the cooldown. Lane identity is best-effort metadata from the client — in-process subagents that share a session id share one lane.
 
 Queue size, timeout budgets, cancellation and capacity accounting are identical for both strategies.
 
-### 429 handling
+### 429 and connection-failure handling
 
 The daemon inspects non-2xx `429` responses before forwarding them and classifies them: concurrent stream/agent-slot exhaustion (`stream is busy`, `too many concurrent`, `every agent ... is busy`), rate limits, tokens/requests per minute, quota, billing and auth failures. Proxy mode only classifies HTTP `429` responses; a provider busy error embedded inside an HTTP `200` SSE stream is forwarded as stream content rather than replayed by the proxy.
 
-- Transient concurrency/rate-limit 429s requeue the request with a bounded retry count, exponential backoff with jitter, and a group-wide cooldown so several Pi processes don't stampede the provider in lockstep.
+It also retries pre-header upstream connection failures — resets, refused connections, connection timeouts, broken pipes, temporary DNS failures and socket hangups (`ECONNRESET`, `ECONNREFUSED`, `ETIMEDOUT`, `EPIPE`, `EAI_AGAIN`, `ENOTFOUND`) — instead of immediately returning the `502 ... upstream connection failed` body.
+
+- Transient concurrency/rate-limit 429s and pre-header connection failures requeue the request with a bounded retry count, exponential backoff with jitter, and a group-wide cooldown so several Pi processes don't stampede the provider in lockstep. Both share the same `retryOnBusy`, `maxRetries` and `retryDelayMs` budget and `entry.retries` counter; setting `retryOnBusy: false` or `maxRetries: 0` disables both.
+- Connection failures retry the buffered request body unchanged and do not count as `upstream429`; only `stats.retried` increments. A retry temporarily cools down the shared concurrency group, just like a 429.
 - `Retry-After` and `retry-after-ms` headers are respected when present (seconds or HTTP date); the group waits at least that long.
-- If retries are exhausted or the error looks permanent (monthly/daily quota, billing, insufficient credits, invalid key), the original 429 response is forwarded unchanged. Genuine quota and billing failures are never hidden behind the queue.
-- Retries only happen before any response bytes reach the client. Once streaming content has started it is never automatically replayed.
-- Lease mode reports pre-output stream errors to the daemon; the same classification/requeue/cooldown policy applies using the error text, and quota/billing/auth wording still passes through.
+- If retries are exhausted or the error looks permanent (monthly/daily quota, billing, insufficient credits, invalid key), the original 429 response is forwarded unchanged. Quota and billing failures are never hidden behind the queue. Exhausted connection retries keep the existing sanitized `502 upstream_error` response. Aborts, certificate failures, malformed URLs and permanent provider errors are not retried.
+- Retries only happen before any response bytes reach the client (and, for connection failures, before an upstream response starts). Once streaming content or headers have started it is never automatically replayed.
+- Lease mode reports pre-output stream errors to the daemon; the same classification/requeue/cooldown policy applies using the error text, including `Connection error` / `ECONNRESET` wording, and quota/billing/auth wording still passes through. Errors marked aborted are not retried.
+- The coordinator proxy retries the same pre-header connection failures under its route's policy.
 - Adapter/SDK retries are explicitly disabled (`maxRetries: 0`) for queued providers so the scheduler's attempt count is the real upstream count; Pi's own agent-level auto-retry still applies after a forwarded error, bounded by Pi's settings.
 - Same-provider retry (below) is skipped for queue-enabled profiles so the scheduler remains the only retry owner there.
+- This retries an interrupted request before output; it does not resume a partially generated response. Even before response headers, the upstream may already have processed the POST, so exactly-once billing or execution is not guaranteed.
 
 ### Supported transports
 
@@ -165,7 +170,7 @@ Queueing works in two modes:
 
 - The control channel stays open for the whole stream. If the client process dies or its connection drops, the daemon releases the slot immediately; if the daemon dies, the client aborts the native stream instead of running unaccounted.
 - Scheduler cancel writes a `canceled` line on the control channel; the wrapper aborts the native stream and releases the slot.
-- An error before any streamed output is reported to the daemon as a possible 429. Concurrency/rate-limit text requeues through the scheduler with cooldown and bounded retries; plain `retry after` hints in the error text are honored. Quota, billing and auth errors pass through unchanged and are never retried. Output already streamed is never replayed.
+- An error before any streamed output is reported to the daemon as a possible 429 or connection failure. Concurrency/rate-limit text and connection errors (`Connection error`, `ECONNRESET`, socket reset/refused/timeout wording) requeue through the scheduler with cooldown and bounded retries; plain `retry after` hints in the error text are honored. Aborted errors are not retried. Quota, billing and auth errors pass through unchanged and are never retried. Output already streamed is never replayed.
 - Lease-profile reasoning-effort probes are skipped with an info message; `/endpoints test` uses the lease wrapper, so test messages share the same slot budget.
 
 Any transport not listed above (currently `pi-messages`) is refused, not quietly bypassed: queued profile produces a `queue_unsupported_transport` error in `/endpoints doctor` and refresh, and the generated provider is omitted.

@@ -126,3 +126,55 @@ export function classifyRateLimit(body: string, headers: Record<string, string |
 	const retryable = parseRetryAfterMs(headers) !== undefined;
 	return { kind: "unknown", retryable, detail };
 }
+
+const RETRYABLE_CONNECTION_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "ENOTFOUND"]);
+const CONNECTION_TEXT_PATTERNS: RegExp[] = [
+	/\bECONNRESET\b/i,
+	/\bECONNREFUSED\b/i,
+	/\bETIMEDOUT\b/i,
+	/\bEPIPE\b/i,
+	/\bEAI_AGAIN\b/i,
+	/\bENOTFOUND\b/i,
+	/socket hang up/i,
+	/connection (?:error|reset|refused|closed unexpectedly|lost)\b/i,
+	/network (?:error|reset|unreachable)\b/i,
+];
+const NON_RETRYABLE_TRANSPORT_TEXT: RegExp[] = [
+	/operation (?:was )?aborted/i,
+	/request (?:was )?aborted/i,
+	/\bABORT_ERR\b/i,
+	/certificate|self[- ]signed|\bCERT_[A-Z_]+\b|\bERR_TLS_/i,
+	/invalid url|\bERR_INVALID_URL\b|malformed url/i,
+];
+
+/** Classify a transport failure as a retryable connection error (ECONNRESET, refused, DNS, socket hang up). */
+export function isRetryableUpstreamConnectionError(input: unknown): boolean {
+	let code: string | undefined;
+	let name = "";
+	let message = "";
+	if (typeof input === "string") {
+		message = input;
+	} else if (input instanceof Error) {
+		message = input.message;
+		name = input.name;
+		const rawCode = (input as NodeJS.ErrnoException).code;
+		if (typeof rawCode === "string" && rawCode) code = rawCode.toUpperCase();
+	} else if (input && typeof input === "object") {
+		const record = input as Record<string, unknown>;
+		if (typeof record.message === "string") message = record.message;
+		if (typeof record.name === "string") name = record.name;
+		if (typeof record.code === "string" && record.code) code = record.code.toUpperCase();
+	}
+	if (name === "AbortError") return false;
+	if (NON_RETRYABLE_TRANSPORT_TEXT.some((pattern) => pattern.test(message))) return false;
+	if (message) {
+		const limit = classifyRateLimit(message);
+		if (limit.kind === "billing" || limit.kind === "quota" || limit.kind === "auth") return false;
+	}
+	if (code) {
+		if (NON_RETRYABLE_TRANSPORT_TEXT.some((pattern) => pattern.test(code))) return false;
+		if (RETRYABLE_CONNECTION_CODES.has(code)) return true;
+	}
+	if (!message) return false;
+	return CONNECTION_TEXT_PATTERNS.some((pattern) => pattern.test(message));
+}

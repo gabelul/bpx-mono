@@ -25,7 +25,7 @@ import { request as httpsRequest } from "node:https";
 import { join } from "node:path";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { SchedulerEngine, type PersistedGroupStats, type RequestHooks, type RequestRecord } from "./engine.ts";
-import { classifyRateLimit, parseRetryAfterMs } from "./errors.ts";
+import { classifyRateLimit, isRetryableUpstreamConnectionError, parseRetryAfterMs } from "./errors.ts";
 import {
 	challengeMac,
 	DEFAULT_QUEUE_POLICY,
@@ -654,11 +654,16 @@ async function handleLeaseAction(req: IncomingMessage, res: ServerResponse, leas
 				if (Number.isFinite(value) && value >= 0) retryAfterMs = Math.ceil(match[2] && /^ms|milli/i.test(match[2]) ? value : value * 1000);
 			}
 		}
+		const connectionFailure = classification.kind === "unknown" && isRetryableUpstreamConnectionError(errorText);
 		if (retryAfterMs !== undefined && classification.kind === "unknown") classification.retryable = true;
-		const result = engine.markUpstream429(leaseId, { classification, retryAfterMs });
-		if (result.retried) {
-			ctx.active = false;
-		}
+		// Clear active before requeue: a zero-delay retry can synchronously grant
+		// the slot and invoke onDispatch (which sets ctx.active = true) before
+		// markUpstream... returns.
+		ctx.active = false;
+		const result = connectionFailure
+			? engine.markUpstreamConnectionFailure(leaseId)
+			: engine.markUpstream429(leaseId, { classification, retryAfterMs });
+		if (!result.retried) ctx.active = true;
 		respondJson(res, 200, { ok: true, ...result });
 		return;
 	}
@@ -1006,11 +1011,36 @@ async function dispatchUpstream(
 	attemptAbort.signal.addEventListener("abort", onAbort, { once: true });
 	upstreamReq.on("error", (error) => {
 		if (ctx.finished) return;
+		if (ctx.currentAbort !== attemptAbort) return;
 		if (ctx.clientClosed || attemptAbort.signal.aborted) {
 			ctx.finished = true;
 			cleanupProxyContext(entry.id, ctx);
 			engine.complete(entry.id, "canceled");
 			return;
+		}
+		if (
+			entry.state === "active" &&
+			!entry.finished &&
+			!entry.canceling &&
+			!ctx.clientClosed &&
+			!ctx.headersSent &&
+			!ctx.upstreamRes &&
+			!res.headersSent &&
+			!res.writableEnded &&
+			isRetryableUpstreamConnectionError(error)
+		) {
+			// Clear the failed attempt BEFORE requeueing: a zero-delay retry can
+			// dispatch synchronously and install a new attempt in ctx.
+			if (ctx.upstreamIdleTimer) {
+				clearTimeout(ctx.upstreamIdleTimer);
+				ctx.upstreamIdleTimer = undefined;
+			}
+			if (ctx.currentAbort === attemptAbort) ctx.currentAbort = undefined;
+			if (ctx.upstreamReq === upstreamReq) ctx.upstreamReq = undefined;
+			ctx.upstreamRes = undefined;
+			attemptAbort.signal.removeEventListener("abort", onAbort);
+			const decision = engine.markUpstreamConnectionFailure(entry.id);
+			if (decision.retried) return;
 		}
 		ctx.finished = true;
 		cleanupProxyContext(entry.id, ctx);
@@ -1045,15 +1075,17 @@ async function handleUpstreamResponse(
 		if (ctx.finished || ctx.clientClosed || entry.finished) return;
 		const classification = classifyRateLimit(collected.toString("utf8"), upstreamRes.headers);
 		const retryAfterMs = parseRetryAfterMs(upstreamRes.headers);
+		// Clear this attempt BEFORE requeueing: a zero-delay retry can dispatch
+		// synchronously and install a new attempt in ctx.
+		if (ctx.upstreamIdleTimer) {
+			clearTimeout(ctx.upstreamIdleTimer);
+			ctx.upstreamIdleTimer = undefined;
+		}
+		ctx.currentAbort = undefined;
+		ctx.upstreamReq = undefined;
+		ctx.upstreamRes = undefined;
 		const decision = engine.markUpstream429(entry.id, { classification, retryAfterMs });
 		if (decision.retried) {
-			if (ctx.upstreamIdleTimer) {
-				clearTimeout(ctx.upstreamIdleTimer);
-				ctx.upstreamIdleTimer = undefined;
-			}
-			ctx.currentAbort = undefined;
-			ctx.upstreamReq = undefined;
-			ctx.upstreamRes = undefined;
 			// Keep the client connection and body buffer for the next dispatch.
 			return;
 		}

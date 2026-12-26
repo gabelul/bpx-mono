@@ -175,6 +175,46 @@ describe("SchedulerEngine", () => {
 		expect(engine.snapshot().groups[0]?.stats.retried).toBe(0);
 	});
 
+	it("requeues connection failures with the shared retry budget but without counting as 429s", async () => {
+		const engine = new SchedulerEngine({ random: () => 0 });
+		register(engine, "a", { policy: { maxConcurrent: 1, retryOnBusy: true, maxRetries: 2, retryDelayMs: 10 } });
+		const h = hooks();
+		const first = engine.admit("route-a", { model: "m1" }, h.value).entry!;
+		const second = engine.admit("route-a", { model: "m2" }, h.value).entry!;
+		const firstDecision = engine.markUpstreamConnectionFailure(first.id);
+		expect(firstDecision).toMatchObject({ retried: true, retries: 1, delayMs: 10 });
+		expect(h.dispatched).toHaveLength(1);
+		await sleep(40);
+		expect(h.dispatched.map((entry) => entry.model)).toEqual(["m1", "m1"]);
+		// A 429 and a connection failure share the same retry counter.
+		const mixed = engine.markUpstream429(first.id, {
+			classification: classifyRateLimit("Your stream is busy with another request."),
+			retryAfterMs: 0,
+		});
+		expect(mixed).toMatchObject({ retried: true, retries: 2 });
+		expect(engine.markUpstreamConnectionFailure(first.id)).toMatchObject({ retried: false, retries: 2 });
+		engine.complete(first.id, "completed");
+		engine.complete(second.id, "completed");
+		const stats = engine.snapshot().groups[0]?.stats;
+		expect(stats?.upstream429).toBe(1);
+		expect(stats?.retried).toBe(2);
+	});
+
+	it("does not requeue connection failures when retries are disabled or exhausted", () => {
+		for (const overrides of [{ retryOnBusy: false, maxRetries: 2 }, { retryOnBusy: true, maxRetries: 0 }]) {
+			const engine = new SchedulerEngine();
+			register(engine, "a", { policy: { maxConcurrent: 1, ...overrides } });
+			const h = hooks();
+			const entry = engine.admit("route-a", {}, h.value).entry!;
+			expect(engine.markUpstreamConnectionFailure(entry.id).retried).toBe(false);
+			engine.complete(entry.id, "failed");
+			const stats = engine.snapshot().groups[0]?.stats;
+			expect(stats?.upstream429).toBe(0);
+			expect(stats?.retried).toBe(0);
+			expect(stats?.failed).toBe(1);
+		}
+	});
+
 	it("records queue wait stats and supports reset", () => {
 		const engine = new SchedulerEngine();
 		register(engine, "a", { policy: { maxConcurrent: 1 } });

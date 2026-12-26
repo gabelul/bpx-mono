@@ -438,7 +438,7 @@ export function createQueuedStreamSimple(
 		if (typeof adapterOptions.timeoutMs === "number" && adapterOptions.timeoutMs > 0) {
 			adapterOptions.timeoutMs = adapterOptions.timeoutMs + Math.max(0, queueTimeoutMs);
 		}
-		// The scheduler owns retry policy (429 requeue, cooldown, bounded attempts).
+		// The scheduler owns retry policy (429 and pre-output connection failures: requeue, cooldown, bounded attempts).
 		// Disable adapter/SDK retries so one failed request cannot multiply upstream
 		// attempts behind the scheduler's back.
 		adapterOptions.maxRetries = 0;
@@ -632,7 +632,8 @@ async function pumpLeasedStream(input: {
 			if (cancelReason) throw cancelReason;
 			if (innerError) {
 				const errorText = innerError.error.errorMessage ?? "";
-				if (!outputStarted) {
+				const aborted = innerError.reason === "aborted" || innerError.error.stopReason === "aborted";
+				if (!outputStarted && !aborted) {
 					let busy: { retried: boolean; retries: number; delayMs?: number } | undefined;
 					try {
 						busy = await lease.reportBusy(errorText);

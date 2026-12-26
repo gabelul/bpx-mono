@@ -17,7 +17,7 @@ import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { loadCoordinatorConfig, parseCoordinatorConfig, type CoordinatorClientConfig, type CoordinatorConfig, type CoordinatorRouteConfig } from "./config.ts";
 import { SchedulerEngine, type PersistedGroupStats, type RequestHooks, type RequestRecord } from "../scheduler/engine.ts";
-import { classifyRateLimit, parseRetryAfterMs } from "../scheduler/errors.ts";
+import { classifyRateLimit, isRetryableUpstreamConnectionError, parseRetryAfterMs } from "../scheduler/errors.ts";
 import {
 	ERROR_CODE_SCHEDULER_AUTH,
 	HEADER_CLIENT_PID,
@@ -455,13 +455,38 @@ async function dispatchUpstream(
 	ctx.upstreamTimer.unref?.();
 	const onAbort = () => upstreamReq.destroy();
 	attemptAbort.signal.addEventListener("abort", onAbort, { once: true });
-	upstreamReq.on("error", () => {
+	upstreamReq.on("error", (error) => {
 		if (ctx.finished) return;
+		if (ctx.currentAbort !== attemptAbort) return;
 		if (ctx.clientClosed || attemptAbort.signal.aborted) {
 			ctx.finished = true;
 			cleanupProxyContext(entry.id, ctx, state.bodies);
 			state.engine.complete(entry.id, "canceled");
 			return;
+		}
+		if (
+			entry.state === "active" &&
+			!entry.finished &&
+			!entry.canceling &&
+			!ctx.clientClosed &&
+			!ctx.headersSent &&
+			!ctx.upstreamRes &&
+			!res.headersSent &&
+			!res.writableEnded &&
+			isRetryableUpstreamConnectionError(error)
+		) {
+			// Clear the failed attempt BEFORE requeueing: a zero-delay retry can
+			// dispatch synchronously and install a new attempt in ctx.
+			if (ctx.upstreamTimer) {
+				clearTimeout(ctx.upstreamTimer);
+				ctx.upstreamTimer = undefined;
+			}
+			if (ctx.currentAbort === attemptAbort) ctx.currentAbort = undefined;
+			if (ctx.upstreamReq === upstreamReq) ctx.upstreamReq = undefined;
+			ctx.upstreamRes = undefined;
+			attemptAbort.signal.removeEventListener("abort", onAbort);
+			const decision = state.engine.markUpstreamConnectionFailure(entry.id);
+			if (decision.retried) return;
 		}
 		ctx.finished = true;
 		cleanupProxyContext(entry.id, ctx, state.bodies);
@@ -500,15 +525,15 @@ async function handleUpstreamResponse(
 		if (ctx.finished || ctx.clientClosed || entry.finished) return;
 		const classification = classifyRateLimit(collected.toString("utf8"), upstreamRes.headers);
 		const retryAfterMs = parseRetryAfterMs(upstreamRes.headers);
+		// Clear this attempt BEFORE requeueing: a zero-delay retry can dispatch
+		// synchronously and install a new attempt in ctx.
+		if (ctx.upstreamTimer) clearTimeout(ctx.upstreamTimer);
+		ctx.upstreamTimer = undefined;
+		ctx.currentAbort = undefined;
+		ctx.upstreamReq = undefined;
+		ctx.upstreamRes = undefined;
 		const decision = state.engine.markUpstream429(entry.id, { classification, retryAfterMs });
-		if (decision.retried) {
-			if (ctx.upstreamTimer) clearTimeout(ctx.upstreamTimer);
-			ctx.upstreamTimer = undefined;
-			ctx.currentAbort = undefined;
-			ctx.upstreamReq = undefined;
-			ctx.upstreamRes = undefined;
-			return;
-		}
+		if (decision.retried) return;
 		if (ctx.finished || ctx.clientClosed || res.headersSent || res.writableEnded) return;
 		const responseHeaders = filterResponseHeaders(upstreamRes.headers);
 		responseHeaders["content-length"] = String(collected.length);
