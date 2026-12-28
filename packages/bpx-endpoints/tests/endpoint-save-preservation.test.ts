@@ -126,3 +126,32 @@ describe("saveEndpointProfile model policy preservation", () => {
     expect(await readGeneratedModels("q")).toEqual(["x"]);
   });
 });
+
+describe("provider-wide model defaults through the real save path", () => {
+  it("writes the wildcard limits into the managed config and generated model cards", async () => {
+    const { pi, ctx } = harness!;
+    const original = endpointProfile({
+      modelOverrides: {
+        "*": {
+          contextWindow: 1_000_000,
+          maxTokens: 384_000,
+          inputLimits: { maxRequestBytes: 8_388_608 },
+        },
+      },
+    });
+    await writeState(harness!.agentDir, { p: original }, { p: cachedModels(["m1"]) });
+
+    await saveEndpointProfile(pi as never, ctx as never, original, "p", undefined, new AbortController().signal);
+
+    const managed = await readManaged();
+    expect(managed.profiles.p!.modelOverrides).toEqual({
+      "*": { contextWindow: 1_000_000, maxTokens: 384_000, inputLimits: { maxRequestBytes: 8_388_608 } },
+    });
+    const generated = JSON.parse(
+      await readFile(join(harness!.agentDir, "bpx-endpoints", "models.generated.json"), "utf8"),
+    ) as ModelsConfig;
+    const model = generated.providers.p!.models![0]!;
+    expect(model.contextWindow).toBe(1_000_000);
+    expect(model.maxTokens).toBe(384_000);
+  });
+});

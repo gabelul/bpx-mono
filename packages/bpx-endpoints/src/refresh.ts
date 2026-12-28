@@ -560,6 +560,33 @@ function extractModelEntries(payload: unknown): Array<{ id?: string; value: unkn
   return undefined;
 }
 
+/**
+ * Top-level /models limit keys. Endpoints that report limits next to `id`
+ * (e.g. `context_length`) carry the same evidence as a nested `metadata`
+ * object; lifting only the limit aliases keeps unrelated fields (name, cost,
+ * input modalities) from turning an unsourced model into a sourced one.
+ */
+const ENDPOINT_METADATA_KEYS = [
+  "context_window",
+  "contextWindow",
+  "context_length",
+  "context",
+  "max_output_tokens",
+  "maxTokens",
+  "max_tokens",
+  "output_tokens",
+  "output",
+] as const;
+
+/** Lift known metadata keys reported at the top level of a /models entry. */
+function topLevelMetadata(value: Record<string, unknown>): Record<string, unknown> {
+  const lifted: Record<string, unknown> = {};
+  for (const key of ENDPOINT_METADATA_KEYS) {
+    if (value[key] !== undefined) lifted[key] = value[key];
+  }
+  return lifted;
+}
+
 function parseEndpointModel(entry: { id?: string; value: unknown }): EndpointModel | undefined {
   const { id: keyedId, value } = entry;
   if (typeof value === "string") {
@@ -569,11 +596,13 @@ function parseEndpointModel(entry: { id?: string; value: unknown }): EndpointMod
   if (!isRecord(value)) return keyedId?.trim() ? { id: keyedId } : undefined;
   const id = keyedId?.trim() || firstNonEmptyString(value.id, value.model, value.name);
   if (!id) return undefined;
+  // A nested metadata object wins over top-level keys when both report a field.
+  const metadata = { ...topLevelMetadata(value), ...(isRecord(value.metadata) ? value.metadata : {}) };
   return {
     id,
     name: typeof value.name === "string" && value.name.trim() ? value.name : undefined,
     available: typeof value.available === "boolean" ? value.available : undefined,
-    metadata: isRecord(value.metadata) ? value.metadata : undefined,
+    metadata: Object.keys(metadata).length > 0 ? metadata : undefined,
   };
 }
 

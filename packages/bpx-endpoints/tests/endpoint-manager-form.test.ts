@@ -153,3 +153,75 @@ describe("Endpoint Manager form preservation and navigation", () => {
     }
   });
 });
+
+describe("Provider-wide model defaults in the endpoint form", () => {
+  it("persists default limits as the profile wildcard override and keeps other wildcard keys", () => {
+    const original = editableProfile({
+      modelOverrides: {
+        "*": { inputLimits: { maxRequestBytes: 8_388_608 } },
+        "deepseek-v4.1-flash": { contextWindow: 500_000 },
+      },
+    });
+    const draft = endpointDraftFromProfile(original);
+    expect(draft.defaultContextWindow).toBe("");
+    expect(draft.defaultMaxTokens).toBe("");
+    draft.defaultContextWindow = "1000000";
+    draft.defaultMaxTokens = "384000";
+    const saved = profileFromEndpointDraft(draft);
+    expect(saved.modelOverrides).toEqual({
+      "*": { inputLimits: { maxRequestBytes: 8_388_608 }, contextWindow: 1_000_000, maxTokens: 384_000 },
+      "deepseek-v4.1-flash": { contextWindow: 500_000 },
+    });
+    const reopened = endpointDraftFromProfile(saved);
+    expect(reopened.defaultContextWindow).toBe("1000000");
+    expect(reopened.defaultMaxTokens).toBe("384000");
+  });
+
+  it("clearing a default removes only that wildcard limit", () => {
+    const original = editableProfile({
+      modelOverrides: { "*": { contextWindow: 1_000_000, inputLimits: { maxRequestBytes: 8_388_608 } } },
+    });
+    const draft = endpointDraftFromProfile(original);
+    expect(draft.defaultContextWindow).toBe("1000000");
+    draft.defaultContextWindow = "";
+    expect(profileFromEndpointDraft(draft).modelOverrides).toEqual({ "*": { inputLimits: { maxRequestBytes: 8_388_608 } } });
+    draft.defaultMaxTokens = "";
+    const emptied = editableProfile({ modelOverrides: { "*": { contextWindow: 1_000_000 } } });
+    const emptiedDraft = endpointDraftFromProfile(emptied);
+    emptiedDraft.defaultContextWindow = "";
+    expect(profileFromEndpointDraft(emptiedDraft).modelOverrides).toBeUndefined();
+  });
+
+  it("rejects non-positive defaults with a message that names the field", () => {
+    const draft = endpointDraftFromProfile(editableProfile());
+    draft.defaultContextWindow = "0";
+    expect(() => profileFromEndpointDraft(draft)).toThrow(/Default context window must be a positive integer/);
+    draft.defaultContextWindow = "";
+    draft.defaultMaxTokens = "many";
+    expect(() => profileFromEndpointDraft(draft)).toThrow(/Default max output tokens must be a positive integer/);
+  });
+
+  it("edits the defaults from the form and saves them", async () => {
+    const original = editableProfile({ modelOverrides: { "*": { inputLimits: { maxRequestBytes: 8_388_608 } } } });
+    let savedProfile: EndpointProfile | undefined;
+    const overlay = makeOverlay(original, (profile) => { savedProfile = profile; });
+    overlay.handleInput("e");
+    let reached = false;
+    for (let step = 0; step < 30; step++) {
+      if (overlay.render(90).join("\n").includes("→ Default context")) {
+        reached = true;
+        break;
+      }
+      overlay.handleInput("j");
+    }
+    expect(reached).toBe(true);
+    overlay.handleInput("\r");
+    overlay.handleInput("1000000");
+    overlay.handleInput("\r");
+    overlay.handleInput("\x13");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(savedProfile?.modelOverrides).toEqual({
+      "*": { inputLimits: { maxRequestBytes: 8_388_608 }, contextWindow: 1_000_000 },
+    });
+  });
+});

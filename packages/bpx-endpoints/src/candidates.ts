@@ -1,5 +1,5 @@
 import { nearestEffortMap } from "./reasoning.js";
-import type { BuiltInModelRecord, EndpointModel, MatchKind, ModelConfig, ModelsDevRecord, ParameterSourceCandidate } from "./types.js";
+import type { BuiltInModelRecord, CachedModel, EndpointModel, MatchKind, ModelConfig, ModelsDevRecord, ParameterSourceCandidate } from "./types.js";
 
 export function normalizeModelId(modelId: string): string {
   const cleaned = modelId.trim().replace(/^models\//, "");
@@ -62,8 +62,8 @@ export function generatedDefaultModel(modelId: string, name?: string): ModelConf
 export function endpointMetadataCandidate(endpointModel: EndpointModel, api: string): ParameterSourceCandidate | undefined {
   const metadata = endpointModel.metadata;
   if (!metadata) return undefined;
-  const contextWindow = numberField(metadata.context_window, metadata.contextWindow, metadata.context_length, metadata.context);
-  const maxTokens = numberField(metadata.max_output_tokens, metadata.maxTokens, metadata.max_tokens, metadata.output_tokens, metadata.output);
+  const contextWindow = positiveIntegerField(metadata.context_window, metadata.contextWindow, metadata.context_length, metadata.context);
+  const maxTokens = positiveIntegerField(metadata.max_output_tokens, metadata.maxTokens, metadata.max_tokens, metadata.output_tokens, metadata.output);
   const efforts = reasoningEfforts(metadata.supported_reasoning_levels, metadata.reasoning_efforts, metadata.supported_reasoning_efforts);
   const reasoning = efforts.length > 0 || booleanField(metadata.reasoning, metadata.supports_reasoning, metadata.supportsReasoning);
   const model: ModelConfig = {
@@ -88,6 +88,48 @@ export function endpointMetadataCandidate(endpointModel: EndpointModel, api: str
     modelId: endpointModel.id,
     match: "exact",
     model,
+    ...(contextWindow > 0 || maxTokens > 0
+      ? { reportedLimits: { ...(contextWindow > 0 ? { contextWindow } : {}), ...(maxTokens > 0 ? { maxTokens } : {}) } }
+      : {}),
+  };
+}
+
+/**
+ * Limits the endpoint itself reported for a model. Returned separately from the
+ * candidate's ModelConfig because that model carries 128k/16k defaults for
+ * fields the endpoint left out; those defaults must not beat a known source.
+ */
+export function endpointReportedLimits(candidates: ParameterSourceCandidate[]): ParameterSourceCandidate["reportedLimits"] {
+  return candidates.find((candidate) => candidate.sourceType === "endpoint-metadata")?.reportedLimits;
+}
+
+/**
+ * Base model for a parameter candidate: the candidate's own metadata with the
+ * endpoint's reported limits overlaid. The endpoint is the provider of the
+ * model, so its own numbers beat whatever third-party source matched the id;
+ * only fields it actually reported are overlaid. When the chosen source is the
+ * endpoint candidate or a generated default, unreported limits come from the
+ * best non-endpoint candidate so the 128k/16k placeholders never beat a known
+ * value. Shared by generation and the model manager so both see the same base.
+ */
+export function baseModelForCandidate(
+  cachedModel: Pick<CachedModel, "id" | "name" | "candidates">,
+  sourceId?: string,
+): ModelConfig {
+  const candidate = sourceId ? cachedModel.candidates.find((item) => item.sourceId === sourceId) : cachedModel.candidates[0];
+  const reported = endpointReportedLimits(cachedModel.candidates);
+  let base = candidate?.model ?? generatedDefaultModel(cachedModel.id, cachedModel.name);
+  if (!reported) return base;
+  const placeholderBase =
+    candidate === undefined || candidate.sourceType === "generated-default" || candidate.sourceType === "endpoint-metadata";
+  if (placeholderBase) {
+    const fallback = cachedModel.candidates.find((item) => item.sourceType !== "endpoint-metadata" && item.sourceType !== "generated-default");
+    if (fallback) base = { ...base, contextWindow: fallback.model.contextWindow, maxTokens: fallback.model.maxTokens };
+  }
+  return {
+    ...base,
+    ...(reported.contextWindow !== undefined ? { contextWindow: reported.contextWindow } : {}),
+    ...(reported.maxTokens !== undefined ? { maxTokens: reported.maxTokens } : {}),
   };
 }
 
@@ -136,6 +178,15 @@ function numberField(...values: unknown[]): number {
   for (const value of values) {
     if (typeof value === "number" && Number.isFinite(value)) return value;
     if (typeof value === "string" && value.trim() && Number.isFinite(Number(value))) return Number(value);
+  }
+  return 0;
+}
+
+/** Return the first positive safe integer from metadata aliases; 0 when none is usable. */
+function positiveIntegerField(...values: unknown[]): number {
+  for (const value of values) {
+    const parsed = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : Number.NaN;
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
   }
   return 0;
 }

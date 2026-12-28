@@ -1,4 +1,4 @@
-import { generatedDefaultModel } from "./candidates.js";
+import { baseModelForCandidate } from "./candidates.js";
 import { applyModelOverride } from "./generator.js";
 import { MODEL_OVERRIDE_WILDCARD, managedModelOverrideLayers, sanitizeWildcardOverride } from "./overrides.js";
 import type {
@@ -73,8 +73,7 @@ export function resolveInheritedModel(input: {
   customWildcard?: Partial<ModelConfig>;
 }): ModelConfig {
   const { profile, cacheModel, sourceId, globalModelOverrides, customWildcard } = input;
-  const candidate = sourceId ? cacheModel.candidates.find((item) => item.sourceId === sourceId) : cacheModel.candidates[0];
-  const base = candidate?.model ?? generatedDefaultModel(cacheModel.id, cacheModel.name);
+  const base = baseModelForCandidate(cacheModel, sourceId);
   const managedLayers = managedModelOverrideLayers(globalModelOverrides, profile, cacheModel.id);
   const sanitizedCustomWildcard = sanitizeWildcardOverride(customWildcard);
   return applyModelOverride(

@@ -3,6 +3,7 @@ import { supportsEffortPolicy } from "./reasoning.js";
 import { normalizeFallbackConfig, normalizeProfile } from "./config.js";
 import { generateModelsConfig } from "./generator.js";
 import { mergeModelsConfig } from "./merge.js";
+import { MODEL_OVERRIDE_WILDCARD } from "./overrides.js";
 import { expandQueuedProviderRegistrations } from "./provider-registrations.js";
 import { effectiveEndpointQueueConfig, queueTransportDiagnostic, queueTransportMode } from "./queue-config.js";
 import { REQUEST_LIMIT_DEFAULTS, normalizeRequestLimitsConfig } from "./request-limits.js";
@@ -22,7 +23,7 @@ import type {
 type SessionView = "list" | "form" | "models" | "completion";
 type FormMode = "add" | "edit";
 type FormSubView = "fields" | "preset" | "protocol" | "auth" | "discovery" | "discovered" | "queue" | "queueStrategy" | "coordinator" | "limits" | "retry" | "fallback" | "fallbackProvider" | "fallbackModel";
-type FormField = "preset" | "name" | "id" | "api" | "baseUrl" | "auth" | "discovery" | "discovered" | "modelsPath" | "modelsUrl" | "probe" | "reasoningProbe" | "reasoningEfforts" | "modelIds" | "headers" | "queue" | "limits" | "retry" | "fallback" | "enabled";
+type FormField = "preset" | "name" | "id" | "api" | "baseUrl" | "auth" | "discovery" | "discovered" | "modelsPath" | "modelsUrl" | "probe" | "reasoningProbe" | "reasoningEfforts" | "modelIds" | "defaultContextWindow" | "defaultMaxTokens" | "headers" | "queue" | "limits" | "retry" | "fallback" | "enabled";
 type QueueField = "enabled" | "maxConcurrent" | "maxQueueSize" | "queueTimeoutMs" | "strategy" | "concurrencyGroup" | "retryOnBusy" | "maxRetries" | "retryDelayMs" | "coordinator";
 type CoordinatorField = "mode" | "url" | "routeId" | "token" | "caFile";
 type RequestLimitsField = "enabled" | "maxBodyMiB" | "warningPercent" | "autoCompactPercent" | "targetPercent" | "autoCompact" | "maxCompactionAttempts" | "showNotifications";
@@ -30,7 +31,7 @@ type RetryField = "enabled" | "maxRetries" | "baseDelayMs";
 
 const FORM_SECTIONS: Array<{ title: string; fields: FormField[] }> = [
   { title: "Connection", fields: ["preset", "name", "id", "api", "baseUrl", "auth", "headers"] },
-  { title: "Models & Discovery", fields: ["discovery", "discovered", "modelsPath", "modelsUrl", "probe", "reasoningProbe", "reasoningEfforts", "modelIds"] },
+  { title: "Models & Discovery", fields: ["discovery", "discovered", "modelsPath", "modelsUrl", "probe", "reasoningProbe", "reasoningEfforts", "modelIds", "defaultContextWindow", "defaultMaxTokens"] },
   { title: "Request Handling", fields: ["queue", "limits", "retry", "fallback"] },
   { title: "Status", fields: ["enabled"] },
 ];
@@ -126,6 +127,8 @@ export function endpointDraftFromProfile(profile: EndpointProfile): EndpointDraf
     reasoningProbe: profile.discovery.reasoningProbe ?? false,
     reasoningEfforts: profile.reasoningEfforts?.join(", ") ?? "",
     modelIds: profile.discovery.modelIds?.join(", ") ?? "",
+    defaultContextWindow: defaultLimitText(profile, "contextWindow"),
+    defaultMaxTokens: defaultLimitText(profile, "maxTokens"),
     headersJson: JSON.stringify(profile.headers ?? {}),
     queueConfigured: profile.queue !== undefined,
     queueEnabled: profile.queue?.enabled ?? false,
@@ -164,6 +167,8 @@ export function newEndpointDraft(config: ManagedConfig): EndpointDraft {
     reasoningProbe: false,
     reasoningEfforts: "",
     modelIds: "",
+    defaultContextWindow: "",
+    defaultMaxTokens: "",
     headersJson: "{}",
     queueConfigured: false,
     queueEnabled: false,
@@ -182,6 +187,7 @@ export function newEndpointDraft(config: ManagedConfig): EndpointDraft {
 export function profileFromEndpointDraft(draft: EndpointDraft): EndpointProfile {
   const headers = parseHeaders(draft.headersJson);
   const modelIds = parseModelIds(draft.modelIds);
+  const modelOverrides = withDefaultModelLimits(draft.modelOverrides, draft.defaultContextWindow, draft.defaultMaxTokens);
   if (draft.queueCoordinatorMode === "remote" && !draft.queueCoordinator) {
     throw new Error(`Profile ${draft.id}: remote coordinator is selected but coordinator settings are missing`);
   }
@@ -214,7 +220,7 @@ export function profileFromEndpointDraft(draft: EndpointDraft): EndpointProfile 
     ...(draft.requestLimits ? { requestLimits: draft.requestLimits } : {}),
     ...(draft.modelPolicy ? { modelPolicy: draft.modelPolicy } : {}),
     ...(draft.parameterSourceSelections ? { parameterSourceSelections: draft.parameterSourceSelections } : {}),
-    ...(draft.modelOverrides ? { modelOverrides: draft.modelOverrides } : {}),
+    ...(modelOverrides ? { modelOverrides } : {}),
     reasoningEfforts: parseModelIds(draft.reasoningEfforts),
     discovery: draft.discoveryMode === "manual"
       ? { mode: "manual", modelsPath: draft.modelsPath.trim() || "/models", reasoningProbe: draft.reasoningProbe, modelIds }
@@ -1244,6 +1250,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     } else if (field === "modelsPath") this.draft.modelsPath = value;
     else if (field === "modelsUrl") this.draft.modelsUrl = value;
     else if (field === "reasoningEfforts") this.draft.reasoningEfforts = value;
+    else if (field === "defaultContextWindow") this.draft.defaultContextWindow = value;
+    else if (field === "defaultMaxTokens") this.draft.defaultMaxTokens = value;
     else if (field === "modelIds") this.draft.modelIds = value;
     else if (field === "headers") this.draft.headersJson = value;
     else if (field === "auth") this.draft.authValue = value;
@@ -1336,6 +1344,12 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     }
     if (/custom headers|header /i.test(message)) {
       if (focusField("headers")) return;
+    }
+    if (/default context window/i.test(message)) {
+      if (focusField("defaultContextWindow")) return;
+    }
+    if (/default max output tokens/i.test(message)) {
+      if (focusField("defaultMaxTokens")) return;
     }
     if (/reasoningEfforts|reasoning/i.test(message)) {
       if (focusField("reasoningEfforts") || focusField("reasoningProbe")) return;
@@ -2778,6 +2792,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     if (field === "probe") return this.draft.probe ? "Yes" : "No";
     if (field === "reasoningProbe") return this.draft.reasoningProbe ? "Yes" : "No";
     if (field === "reasoningEfforts") return this.draft.reasoningEfforts || "(probe / canonical)";
+    if (field === "defaultContextWindow") return this.draft.defaultContextWindow || "(source metadata)";
+    if (field === "defaultMaxTokens") return this.draft.defaultMaxTokens || "(source metadata)";
     if (field === "modelIds") return this.draft.modelIds || "<required>";
     if (field === "headers") return `${Object.keys(safeParseHeaders(this.draft.headersJson)).length} configured`;
     if (field === "queue") return this.queueSummary();
@@ -2795,6 +2811,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     if (field === "modelsPath") return this.draft.modelsPath;
     if (field === "modelsUrl") return this.draft.modelsUrl;
     if (field === "reasoningEfforts") return this.draft.reasoningEfforts;
+    if (field === "defaultContextWindow") return this.draft.defaultContextWindow;
+    if (field === "defaultMaxTokens") return this.draft.defaultMaxTokens;
     if (field === "modelIds") return this.draft.modelIds;
     if (field === "headers") return this.draft.headersJson;
     if (field === "auth") return this.draft.authValue;
@@ -2886,6 +2904,43 @@ function safeParseHeaders(value: string): Record<string, string> {
 function parseModelIds(value: string): string[] {
   const ids = value.split(/[,\s]+/).map((item) => item.trim()).filter(Boolean);
   return [...new Set(ids)];
+}
+
+/** Display text for a provider-wide limit default stored on the profile wildcard override. */
+function defaultLimitText(profile: EndpointProfile, field: "contextWindow" | "maxTokens"): string {
+  const value = profile.modelOverrides?.[MODEL_OVERRIDE_WILDCARD]?.[field];
+  return typeof value === "number" ? String(value) : "";
+}
+
+/**
+ * Fold the form's provider-wide limit defaults into the profile "*" override.
+ * Every other wildcard key (inputLimits, cost, …) is preserved; an empty field
+ * removes just that limit so the generated models fall back to source metadata.
+ */
+function withDefaultModelLimits(
+  overrides: EndpointProfile["modelOverrides"],
+  contextWindowRaw: string,
+  maxTokensRaw: string,
+): EndpointProfile["modelOverrides"] {
+  const contextWindow = parseDefaultLimit(contextWindowRaw, "Default context window");
+  const maxTokens = parseDefaultLimit(maxTokensRaw, "Default max output tokens");
+  const next = overrides ? (structuredClone(overrides) as Record<string, Record<string, unknown>>) : {};
+  const wildcard = { ...(next[MODEL_OVERRIDE_WILDCARD] ?? {}) };
+  if (contextWindow === undefined) delete wildcard.contextWindow;
+  else wildcard.contextWindow = contextWindow;
+  if (maxTokens === undefined) delete wildcard.maxTokens;
+  else wildcard.maxTokens = maxTokens;
+  if (Object.keys(wildcard).length === 0) delete next[MODEL_OVERRIDE_WILDCARD];
+  else next[MODEL_OVERRIDE_WILDCARD] = wildcard;
+  return Object.keys(next).length > 0 ? (next as EndpointProfile["modelOverrides"]) : undefined;
+}
+
+function parseDefaultLimit(raw: string, label: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const parsed = Number(trimmed);
+  if (!/^\d+$/.test(trimmed) || !Number.isSafeInteger(parsed) || parsed <= 0) throw new Error(`${label} must be a positive integer.`);
+  return parsed;
 }
 
 function manualDiscovery(profile: EndpointProfile): EndpointDiscoveryResult {
@@ -3209,6 +3264,8 @@ function fieldLabel(field: FormField): string {
     probe: "Path probing",
     reasoningProbe: "Reasoning probe",
     reasoningEfforts: "Reasoning efforts",
+    defaultContextWindow: "Default context",
+    defaultMaxTokens: "Default max output",
     modelIds: "Model IDs",
     headers: "Custom headers",
     queue: "Queue & Concurrency",
@@ -3235,6 +3292,8 @@ function fieldDescription(field: FormField): string {
     probe: "On 404/empty discovery, try /models, /v1/models, /api/tags, /api/models at the origin.",
     reasoningProbe: "Probe the endpoint for accepted reasoning effort values on refresh (openai-completions / openai-responses).",
     reasoningEfforts: "Comma separated reasoning_effort values this endpoint accepts. Wins over probe results.",
+    defaultContextWindow: "Context window in tokens applied to every model in this endpoint (profile wildcard override). Blank uses each model's source metadata; per-model overrides still win.",
+    defaultMaxTokens: "Maximum output tokens applied to every model in this endpoint (profile wildcard override). Blank uses each model's source metadata; per-model overrides still win.",
     modelIds: "Comma or whitespace separated exact model IDs.",
     headers: "JSON object. Values may use literal, $ENV, or !command syntax.",
     queue: "Optional cross-process concurrency limit and request queue. Enter to edit.",

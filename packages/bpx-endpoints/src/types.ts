@@ -194,6 +194,9 @@ export interface EndpointDraft {
   reasoningProbe: boolean;
   reasoningEfforts: string;
   modelIds: string;
+  /** Provider-wide limit defaults, persisted as the profile "*" model override. */
+  defaultContextWindow: string;
+  defaultMaxTokens: string;
   headersJson: string;
   queueConfigured: boolean;
   queueEnabled: boolean;
@@ -308,6 +311,12 @@ export interface ParameterSourceCandidate {
   modelId: string;
   match: MatchKind;
   model: ModelConfig;
+  /**
+   * Limits the endpoint itself reported in its /models response. Unset fields
+   * were not reported — they must never be replaced with defaults here, since
+   * the generator fills them from the best parameter source instead.
+   */
+  reportedLimits?: { contextWindow?: number; maxTokens?: number };
 }
 
 export interface CachedModel {

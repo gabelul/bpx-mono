@@ -1,4 +1,4 @@
-import { generatedDefaultModel } from "./candidates.js";
+import { baseModelForCandidate, generatedDefaultModel } from "./candidates.js";
 import { managedModelOverrideLayers } from "./overrides.js";
 import { detectQueueGroupConflicts, queueTransportDiagnostic, resolveEndpointQueueConfig } from "./queue-config.js";
 import { buildReasoningModel, CANONICAL_THINKING_LEVEL_MAP, isCompleteThinkingLevelMap, migrateLegacyReasoningCache, nearestEffortMap, REASONING_EVIDENCE_TTL_MS, supportedEffortsFromResult, PI_THINKING_LEVELS } from "./reasoning.js";
@@ -79,6 +79,11 @@ export function generateModelsConfig(
   return { config: output, issues };
 }
 
+/**
+ * Endpoint-reported limits are the provider's own statement about its models,
+ * so they win over whatever third-party source matched the id. The shared
+ * helper keeps the model manager on the same base; overrides below still win.
+ */
 function buildModelsForProfile(
   profile: EndpointProfile,
   cachedModels: Record<string, CachedModel>,
@@ -98,7 +103,7 @@ function buildModelsForProfile(
       : cachedModel.candidates[0];
     if (!candidate || candidate.sourceType === "generated-default") unsourcedCount += 1;
     if (candidate?.match === "fuzzy") fuzzyCount += 1;
-    const base = candidate?.model ?? generatedDefaultModel(cachedModel.id, cachedModel.name);
+    const base = baseModelForCandidate(cachedModel, configuredSource);
     // Wildcard "*" defaults apply to every included model, then exact model-id
     // overrides. Wildcards never alter id/api/routing fields.
     const overrides = managedModelOverrideLayers(globalOverrides, profile, cachedModel.id);

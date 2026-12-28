@@ -382,6 +382,7 @@ Discovery runs in two modes: the endpoint's own model list (`discovery.mode: "en
 - **Response shapes**: bare arrays, `data[]`, `models[]`, `data.models[]` nesting, and object-keyed maps all parse. Duplicate ids drop, id-less entries skip — both counted in warnings you'll see in doctor.
 - **Retries**: transient network errors, 429 (honoring `Retry-After`), and 5xx retry with backoff. Auth failures don't.
 - **Parameter sources** come from pi's built-in metadata plus a [models.dev](https://models.dev) sync cached locally (24h TTL, offline fallback), so refresh works when you're offline. Fuzzy matches surface as warnings; you can pick a different source per model from the manager.
+- **Endpoint-reported limits win.** When a `/models` entry reports its own limits — top-level `context_length`, `context_window`, `max_output_tokens`, `max_tokens`, or the same keys inside a `metadata` object — those values overlay the context window and max output of whichever parameter source matched the id. Only the fields the endpoint actually reported are overlaid; the rest stays with the matched source, which can still be pi's 128k / 16k placeholder when nothing matched (set a provider default below in that case). Pinning a parameter source chooses the metadata donor, not the operational limits: the endpoint keeps winning on the limits it reports. Model overrides still win over everything.
 - **Inclusion policy** is include-all with exclusions by default, or `includeOnly` with an explicit list.
 
 ## Model overrides
@@ -394,6 +395,8 @@ Two override layers survive into the generated pi model cards:
 Keys are model IDs. The reserved key `"*"` is a wildcard default for every included model in that scope; exact model ID keys always win. Managed precedence, broad to exact: top-level `"*"` → profile `"*"` → top-level `model-id` → profile `model-id`. Custom overrides apply last in the same `"*"` → exact order.
 
 Wildcard entries apply model metadata only (`input`, `inputLimits`, `contextWindow`, `maxTokens`, `cost`, `reasoning`, `thinkingLevelMap`, `compat`, sampling params). Identity and routing fields (`id`, `api`, `baseUrl`, `headers`, `apiKey`, `authHeader`) are ignored on `"*"`; use an exact model ID override for per-model API routing.
+
+In `/endpoints`, the **Default context** and **Default max output** rows in **Models & Discovery** edit the profile's `"*"` wildcard `contextWindow` and `maxTokens`. Blank removes that limit and lets source metadata (or the endpoint) decide; other wildcard keys such as `inputLimits` are left alone, and exact per-model overrides in the model manager still beat the provider default.
 
 Example: give every model on a profile the same request-body budget and image resize cap, including models discovered later:
 
