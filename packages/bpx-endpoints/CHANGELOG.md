@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.0](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.9.0...bpx-endpoints-v0.10.0) (2026-12-28)
+
+
+### Features
+
+* **endpoints:** honor reported limits and provider defaults ([5315bcc](https://github.com/gabelul/bpx-mono/commit/5315bcc79b41116dbc9375df26776c67ae4e48e0))
+
 ## [0.9.0](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.8.0...bpx-endpoints-v0.9.0) (2026-12-26)
 
 Fallback targets and queued retries both had a gap that only shows up when you need them. The fallback editor made you type provider and model names from memory. A provider reset a socket before sending headers and the queue turned it into a 502 on the first try. Both are fixed here.
