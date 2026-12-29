@@ -16,7 +16,7 @@ function profile(overrides: Partial<EndpointProfile> = {}): EndpointProfile {
   };
 }
 
-function makeOverlay(operations: Partial<EndpointManagerOperations>): {
+function makeOverlay(operations: Partial<EndpointManagerOperations>, profileOverrides: Partial<EndpointProfile> = {}): {
   overlay: EndpointManagerSessionOverlay;
   render(): string;
   deleted: string[];
@@ -25,7 +25,7 @@ function makeOverlay(operations: Partial<EndpointManagerOperations>): {
   const deleted: string[] = [];
   const answers: Array<boolean | string | undefined> = [];
   const data: EndpointManagerData = {
-    config: { version: 1, profiles: { p: profile() } },
+    config: { version: 1, profiles: { p: profile(profileOverrides) } },
     doctor: { issues: [] } as never,
     runtimeApis: ["openai-completions"],
   };
@@ -120,5 +120,67 @@ describe("endpoint manager asks destructive questions in its own UI", () => {
     m.overlay.handleInput("\x1b");
     await settle();
     expect(m.answers).toEqual([undefined]);
+  });
+});
+
+describe("refresh from the list", () => {
+  it("says why a disabled endpoint was not refreshed instead of refreshing it", async () => {
+    let refreshes = 0;
+    const m = makeOverlay(
+      {
+        refresh: async () => {
+          refreshes += 1;
+          return undefined as never;
+        },
+      },
+      { enabled: false },
+    );
+    m.overlay.handleInput("r");
+    await settle();
+    expect(refreshes).toBe(0);
+    expect(m.render()).toContain("is disabled — nothing was refreshed");
+  });
+
+  it("reports the model count after a single refresh", async () => {
+    let refreshId: string | undefined;
+    const m = makeOverlay({
+      refresh: async (profileId) => {
+        refreshId = profileId;
+        return {
+          config: { version: 1, profiles: { p: profile() } },
+          doctor: { issues: [] },
+          runtimeApis: ["openai-completions"],
+          cache: { version: 1, profiles: { p: { refreshedAt: new Date().toISOString(), endpointModels: [], warnings: [], models: { a: {} as never, b: {} as never } } } },
+        } as never;
+      },
+      toggleProfileEnabled: async () => ({
+        config: { version: 1, profiles: { p: profile({ enabled: false }) } },
+        doctor: { issues: [] },
+        runtimeApis: ["openai-completions"],
+      }) as never,
+    });
+    m.overlay.handleInput("r");
+    await settle();
+    expect(refreshId).toBe("p");
+    expect(m.render()).toContain("Refreshed p · 2 models");
+  });
+
+  it("refreshes every enabled endpoint and says disabled ones are skipped", async () => {
+    let called = 0;
+    const m = makeOverlay({
+      refresh: async (profileId) => {
+        called += 1;
+        expect(profileId).toBeUndefined(); // bulk refresh names no profile
+        return {
+          config: { version: 1, profiles: { p: profile() } },
+          doctor: { issues: [] },
+          runtimeApis: ["openai-completions"],
+        } as never;
+      },
+    });
+    m.overlay.handleInput("R");
+    await settle();
+    expect(called).toBe(1);
+    expect(m.render()).toContain("disabled ones are skipped");
   });
 });

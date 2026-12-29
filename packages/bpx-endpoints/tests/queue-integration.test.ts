@@ -248,7 +248,19 @@ describe("cross-process queue integration", () => {
 	}, 20_000);
 
 	it("6. queued request canceled before dispatch never reaches the upstream", async () => {
-		const upstream = await mockUpstream({ delayMs: 350 });
+		// The active request holds the slot until the test releases it. A fixed
+		// upstream delay raced the child's cold start: under parallel load the
+		// slot sometimes freed before the child enqueued, so nothing ever waited.
+		let releaseActive: () => void = () => undefined;
+		const activeGate = new Promise<void>((resolve) => {
+			releaseActive = resolve;
+		});
+		const upstream = await mockUpstream({
+			handler: async (ctx) => {
+				await activeGate;
+				ctx.sendJson(200, { choices: [{ message: { content: "ok" } }] });
+			},
+		});
 		const agentDir = freshAgentDir();
 		const runtime = createRuntime(agentDir, [route("baudwell", upstream.baseUrl, { policy: testPolicy({ maxConcurrent: 1 }) })]);
 		const active = requestThrough(runtime, `${upstream.baseUrl}/chat/completions`, { model: "active" });
@@ -260,7 +272,7 @@ describe("cross-process queue integration", () => {
 			policy: testPolicy({ maxConcurrent: 1 }),
 			requests: [{ url: `${upstream.baseUrl}/chat/completions`, model: "queued" }],
 		});
-		await waitFor(async () => (await runtime.getStatus())?.totals.waiting === 1, 4000, "queued child request");
+		await waitFor(async () => (await runtime.getStatus())?.totals.waiting === 1, 15_000, "queued child request");
 		const status = await runtime.getStatus();
 		const queuedId = status?.groups[0]?.waiting[0]?.id;
 		expect(queuedId).toBeTruthy();
@@ -271,6 +283,7 @@ describe("cross-process queue integration", () => {
 		const childPayload = childResult.json as { results: Array<{ status: number }> };
 		expect(childPayload.results[0]?.status).toBe(503);
 		expect(upstream.stats.totalRequests).toBe(1);
+		releaseActive(); // nothing else can finish the active request
 		expect((await active).status).toBe(200);
 		const finalStatus = await runtime.getStatus();
 		expect(finalStatus?.groups[0]?.stats.canceled).toBe(1);

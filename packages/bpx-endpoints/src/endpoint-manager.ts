@@ -461,6 +461,45 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     ];
   }
 
+  /**
+   * Refresh from the list. Disabled endpoints are not discovered — refresh-all
+   * skips them, and asking for one refreshes nothing on purpose. Pi's own
+   * notifications render under this panel, so the reason lands in the notice.
+   */
+  private refreshListed(profile: EndpointProfile): void {
+    if (!profile.enabled) {
+      this.notice = { type: "warning", message: `${profile.name} (${profile.id}) is disabled — nothing was refreshed. Enable it with o, then r.` };
+      this.options.tui.requestRender();
+      return;
+    }
+    this.runBusy(
+      "Refreshing endpoint…",
+      (signal) => this.options.operations.refresh(profile.id, signal),
+      (next) => {
+        this.data = next;
+        const models = Object.keys(next.cache?.profiles[profile.id]?.models ?? {}).length;
+        this.notice = { type: "info", message: `Refreshed ${profile.id} · ${models} model${models === 1 ? "" : "s"}.` };
+      },
+    );
+  }
+
+  private refreshAllListed(): void {
+    const enabled = Object.values(this.data.config.profiles).filter((profile) => profile.enabled).length;
+    if (enabled === 0) {
+      this.notice = { type: "warning", message: "No enabled endpoints to refresh." };
+      this.options.tui.requestRender();
+      return;
+    }
+    this.runBusy(
+      "Refreshing endpoints…",
+      (signal) => this.options.operations.refresh(undefined, signal),
+      (next) => {
+        this.data = next;
+        this.notice = { type: "info", message: `Refreshed ${enabled} enabled endpoint${enabled === 1 ? "" : "s"} · disabled ones are skipped.` };
+      },
+    );
+  }
+
   private profileBadges(profile: EndpointProfile): string[] {
     const badges: string[] = [];
     if (profile.queue) {
@@ -796,8 +835,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     else if (data === "a") this.beginAdd();
     else if (selected && data === "e") this.beginEdit(selected);
     else if (selected && isConfirm(data)) this.openModels(selected.id);
-    else if (selected && data === "r") this.runBusy("Refreshing endpoint…", (signal) => this.options.operations.refresh(selected.id, signal), (next) => { this.data = next; });
-    else if (data === "R") this.runBusy("Refreshing endpoints…", (signal) => this.options.operations.refresh(undefined, signal), (next) => { this.data = next; });
+    else if (selected && data === "r") this.refreshListed(selected);
+    else if (data === "R") this.refreshAllListed();
     else if (selected && data === "x") this.runBusy("Deleting endpoint…", async () => this.options.operations.deleteProfile(selected.id, this.prompts()), (next) => { this.data = next; this.listSelected = clampIndex(this.listSelected, Object.keys(next.config.profiles).length); });
     else if (selected && data === "y") this.runBusy("Cloning endpoint…", async () => this.options.operations.cloneProfile(selected.id, this.prompts()), (next) => { this.data = next; });
     else if (selected && data === "o") this.runBusy("Toggling endpoint…", async () => this.options.operations.toggleProfileEnabled(selected.id), (next) => {
