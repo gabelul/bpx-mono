@@ -1,0 +1,124 @@
+import { describe, expect, it } from "vitest";
+import { EndpointManagerSessionOverlay } from "../src/endpoint-manager.js";
+import type { EndpointManagerData, EndpointManagerOperations, EndpointProfile, ManagerPrompts } from "../src/types.js";
+
+function profile(overrides: Partial<EndpointProfile> = {}): EndpointProfile {
+  return {
+    id: "p",
+    enabled: true,
+    name: "Profile",
+    api: "openai-completions",
+    baseUrl: "http://127.0.0.1:1/v1",
+    apiKey: "unused",
+    discovery: { mode: "endpoint", modelsPath: "/models" },
+    modelPolicy: { mode: "includeAll", exclude: [] },
+    ...overrides,
+  };
+}
+
+function makeOverlay(operations: Partial<EndpointManagerOperations>): {
+  overlay: EndpointManagerSessionOverlay;
+  render(): string;
+  deleted: string[];
+  answers: Array<boolean | string | undefined>;
+} {
+  const deleted: string[] = [];
+  const answers: Array<boolean | string | undefined> = [];
+  const data: EndpointManagerData = {
+    config: { version: 1, profiles: { p: profile() } },
+    doctor: { issues: [] } as never,
+    runtimeApis: ["openai-completions"],
+  };
+  const merged = {
+    deleteProfile: async (profileId: string, prompts?: ManagerPrompts) => {
+      // The manager must ask through its own UI: ctx.ui dialogs render under it.
+      const ok = await prompts!.confirm("Delete Endpoint", `Delete ${profileId}? This removes the profile, its cached models and its generated provider entry.`);
+      answers.push(ok);
+      if (ok) deleted.push(profileId);
+      return data;
+    },
+    cloneProfile: async (_profileId: string, prompts?: ManagerPrompts) => {
+      const answer = await prompts!.input("New profile id", "p-copy");
+      answers.push(answer);
+      return data;
+    },
+    ...operations,
+  } as unknown as EndpointManagerOperations;
+  const overlay = new EndpointManagerSessionOverlay({
+    tui: { requestRender: () => undefined } as never,
+    data,
+    operations: merged,
+    done: () => undefined,
+  });
+  return { overlay, render: () => overlay.render(110).join("\n"), deleted, answers };
+}
+
+async function settle(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+describe("endpoint manager asks destructive questions in its own UI", () => {
+  it("renders the delete confirmation instead of the list", async () => {
+    const m = makeOverlay({});
+    m.overlay.handleInput("x");
+    const view = m.render();
+    expect(view).toContain("Delete Endpoint");
+    expect(view).toContain("Delete p?");
+    expect(view).toContain("→ Yes");
+    expect(view).toContain("No");
+    // The list is covered while the question is up.
+    expect(view).not.toContain("enter models · a add");
+  });
+
+  it("deletes only when Yes is chosen", async () => {
+    const confirmed = makeOverlay({});
+    confirmed.overlay.handleInput("x");
+    confirmed.overlay.handleInput("\r");
+    await settle();
+    expect(confirmed.answers).toEqual([true]);
+    expect(confirmed.deleted).toEqual(["p"]);
+
+    const declined = makeOverlay({});
+    declined.overlay.handleInput("x");
+    declined.overlay.handleInput("n");
+    await settle();
+    expect(declined.answers).toEqual([false]);
+    expect(declined.deleted).toEqual([]);
+
+    const escaped = makeOverlay({});
+    escaped.overlay.handleInput("x");
+    escaped.overlay.handleInput("\x1b");
+    await settle();
+    expect(escaped.answers).toEqual([false]);
+  });
+
+  it("moves between Yes and No with the arrows", async () => {
+    const m = makeOverlay({});
+    m.overlay.handleInput("x");
+    m.overlay.handleInput("j");
+    expect(m.render()).toContain("→ No");
+    m.overlay.handleInput("\r");
+    await settle();
+    expect(m.answers).toEqual([false]);
+  });
+
+  it("asks the clone id in the overlay and returns the typed value", async () => {
+    const m = makeOverlay({});
+    m.overlay.handleInput("y");
+    expect(m.render()).toContain("New profile id");
+    expect(m.render()).toContain("enter apply · esc cancel");
+    m.overlay.handleInput("-2");
+    m.overlay.handleInput("\r");
+    await settle();
+    // Prefilled with the default id, cursor at the end: typing appends.
+    expect(m.answers).toEqual(["p-copy-2"]);
+  });
+
+  it("cancels a clone prompt with esc", async () => {
+    const m = makeOverlay({});
+    m.overlay.handleInput("y");
+    m.overlay.handleInput("\x1b");
+    await settle();
+    expect(m.answers).toEqual([undefined]);
+  });
+});

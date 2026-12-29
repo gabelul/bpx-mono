@@ -18,6 +18,7 @@ import type {
   EndpointManagerData,
   EndpointManagerOperations,
   EndpointProfile,
+  ManagerPrompts,
 } from "./types.js";
 
 type SessionView = "list" | "form" | "models" | "completion";
@@ -289,6 +290,21 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   private queueSnapshotFingerprint = "";
   private closed = false;
   private _focused = false;
+  /**
+   * In-overlay prompt. ctx.ui.confirm/input render BELOW a focused custom
+   * overlay, so a confirmation raised from this screen would be invisible
+   * behind it. Destructive actions ask here instead.
+   */
+  private prompt:
+    | {
+        kind: "confirm" | "input";
+        title: string;
+        message: string;
+        input: Input;
+        yesSelected: boolean;
+        resolve: (value: boolean | string | undefined) => void;
+      }
+    | undefined;
 
   constructor(
     private readonly options: {
@@ -325,6 +341,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   }
 
   render(width: number): string[] {
+    if (this.prompt) return this.renderPrompt(width);
     if (this.helpReturn) return this.renderHelp(width);
     if (this.view === "form" && this.formSubView === "queue") return this.renderQueueForm(width);
     if (this.view === "form" && this.formSubView === "coordinator") return this.renderCoordinatorForm(width);
@@ -341,6 +358,11 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   }
 
   handleInput(data: string): void {
+    if (this.prompt) {
+      this.handlePromptInput(data);
+      this.options.tui.requestRender();
+      return;
+    }
     if (this.busyMessage) {
       if (matchesKey(data, Key.escape)) this.activeAbort?.abort();
       return;
@@ -776,8 +798,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     else if (selected && isConfirm(data)) this.openModels(selected.id);
     else if (selected && data === "r") this.runBusy("Refreshing endpoint…", (signal) => this.options.operations.refresh(selected.id, signal), (next) => { this.data = next; });
     else if (data === "R") this.runBusy("Refreshing endpoints…", (signal) => this.options.operations.refresh(undefined, signal), (next) => { this.data = next; });
-    else if (selected && data === "x") this.runBusy("Deleting endpoint…", async () => this.options.operations.deleteProfile(selected.id), (next) => { this.data = next; this.listSelected = clampIndex(this.listSelected, Object.keys(next.config.profiles).length); });
-    else if (selected && data === "y") this.runBusy("Cloning endpoint…", async () => this.options.operations.cloneProfile(selected.id), (next) => { this.data = next; });
+    else if (selected && data === "x") this.runBusy("Deleting endpoint…", async () => this.options.operations.deleteProfile(selected.id, this.prompts()), (next) => { this.data = next; this.listSelected = clampIndex(this.listSelected, Object.keys(next.config.profiles).length); });
+    else if (selected && data === "y") this.runBusy("Cloning endpoint…", async () => this.options.operations.cloneProfile(selected.id, this.prompts()), (next) => { this.data = next; });
     else if (selected && data === "o") this.runBusy("Toggling endpoint…", async () => this.options.operations.toggleProfileEnabled(selected.id), (next) => {
       this.data = next;
       this.notice = { type: "info", message: `Endpoint ${selected.id} ${next.config.profiles[selected.id]?.enabled ? "enabled" : "disabled (models hidden from the picker)"}.` };
@@ -1429,7 +1451,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
       report("warning", `No cached models for ${profileId}. Refresh first.`);
       return;
     }
-    this.runBusy("Sending test message…", (signal) => this.options.operations.sendTestMessage(profile.id, targetModelId, signal), (result) => {
+    this.runBusy("Sending test message…", (signal) => this.options.operations.sendTestMessage(profile.id, targetModelId, signal, this.prompts()), (result) => {
       if (result?.status === "success") {
         report("info", `Test message succeeded for ${profileId}/${targetModelId} in ${result.latencyMs}ms.`);
       } else if (result?.status === "failed") {
@@ -2857,6 +2879,93 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
 
   private theme(): OverlayTheme {
     return this.options.theme ?? plainOverlayTheme;
+  }
+
+  /** Prompt plumbing for operations that need a question while this screen owns the input. */
+  private prompts(): ManagerPrompts {
+    return {
+      confirm: async (title, message) => (await this.askPrompt("confirm", title, message)) === true,
+      input: async (title, initial) => {
+        const answer = await this.askPrompt("input", title, "", initial);
+        return typeof answer === "string" ? answer : undefined;
+      },
+    };
+  }
+
+  private askPrompt(kind: "confirm" | "input", title: string, message: string, initial?: string): Promise<boolean | string | undefined> {
+    const input = new Input();
+    // The prompt owns the keyboard while it is up, so its input renders live.
+    input.focused = true;
+    if (initial !== undefined) {
+      input.setValue(initial);
+      input.handleInput("\x1b[F"); // cursor at the end, like ctx.ui.input prefills
+    }
+    return new Promise((resolve) => {
+      this.prompt = { kind, title, message, input, yesSelected: true, resolve };
+      this.options.tui.requestRender();
+    });
+  }
+
+  private settlePrompt(value: boolean | string | undefined): void {
+    const prompt = this.prompt;
+    this.prompt = undefined;
+    this.options.tui.requestRender();
+    prompt?.resolve(value);
+  }
+
+  private handlePromptInput(data: string): void {
+    const prompt = this.prompt;
+    if (!prompt) return;
+    if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
+      this.settlePrompt(prompt.kind === "confirm" ? false : undefined);
+      return;
+    }
+    if (prompt.kind === "input") {
+      prompt.input.focused = this.focused;
+      if (isConfirm(data)) {
+        this.settlePrompt(prompt.input.getValue().trim());
+        return;
+      }
+      prompt.input.handleInput(data);
+      return;
+    }
+    if (isUp(data) || isDown(data) || data === "j" || data === "k" || data === "\t") {
+      prompt.yesSelected = !prompt.yesSelected;
+      return;
+    }
+    if (data === "y" || data === "Y") return this.settlePrompt(true);
+    if (data === "n" || data === "N") return this.settlePrompt(false);
+    if (isConfirm(data)) this.settlePrompt(prompt.yesSelected);
+  }
+
+  private renderPrompt(width: number): string[] {
+    const t = this.theme();
+    const prompt = this.prompt!;
+    const lines: string[] = [this.formTitleLine(prompt.title, width), padLine("", width)];
+    if (prompt.message) lines.push(...noticeLines(prompt.message, width, (text) => text));
+    lines.push(padLine("", width));
+    let selectedLine = -1;
+    if (prompt.kind === "confirm") {
+      const yes = prompt.yesSelected;
+      lines.push(padLine(`${yes ? t.accent("→ ") : "  "}${yes ? t.accent("Yes") : "Yes"}`, width));
+      if (yes) selectedLine = lines.length - 1;
+      lines.push(padLine(`${yes ? "  " : t.accent("→ ")}${yes ? "No" : t.accent("No")}`, width));
+      if (!yes) selectedLine = lines.length - 1;
+      lines.push(padLine("", width));
+      lines.push(padLine(t.dim("↑↓ navigate · enter select · y/n · esc cancel"), width));
+    } else {
+      prompt.input.focused = true;
+      const typed = prompt.input.render(Math.max(10, width - 8))[0] ?? "";
+      lines.push(padLine(` ${typed}`, width));
+      selectedLine = lines.length - 1;
+      lines.push(padLine("", width));
+      lines.push(padLine(t.dim("enter apply · esc cancel"), width));
+    }
+    return [
+      boxTop(width, t),
+      ...lines.map((line, index) => frameLine(line, width, t, index === selectedLine ? t.selectionBg : t.panelBg)),
+      boxBottom(width, t),
+    ];
   }
 
   private close(): void {

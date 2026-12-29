@@ -240,12 +240,22 @@ export interface EndpointSaveResult {
   modelCount: number;
 }
 
+/**
+ * Questions an operation needs answered while the manager screen owns input.
+ * ctx.ui dialogs render UNDER a focused custom overlay, so operations called
+ * from this screen ask through these hooks instead of Pi's own prompts.
+ */
+export interface ManagerPrompts {
+  confirm(title: string, message: string): Promise<boolean>;
+  input(title: string, initial?: string): Promise<string | undefined>;
+}
+
 export interface EndpointManagerOperations {
   testConnection(profile: EndpointProfile, signal: AbortSignal): Promise<EndpointDiscoveryResult>;
   saveProfile(profile: EndpointProfile, originalId: string | undefined, discovery: EndpointDiscoveryResult | undefined, signal: AbortSignal): Promise<EndpointSaveResult>;
   refresh(profileId: string | undefined, signal: AbortSignal): Promise<EndpointManagerData>;
-  deleteProfile(profileId: string): Promise<EndpointManagerData>;
-  cloneProfile(profileId: string): Promise<EndpointManagerData>;
+  deleteProfile(profileId: string, prompts?: ManagerPrompts): Promise<EndpointManagerData>;
+  cloneProfile(profileId: string, prompts?: ManagerPrompts): Promise<EndpointManagerData>;
   saveModelChanges(profileId: string, changes: {
     policy: ModelPolicy;
     sources: Record<string, string>;
@@ -254,7 +264,7 @@ export interface EndpointManagerOperations {
     apiChanges?: Record<string, string | null>;
   }): Promise<EndpointManagerData>;
   editCustomOverrides(): Promise<EndpointManagerData>;
-  sendTestMessage(profileId: string, modelId: string, signal: AbortSignal): Promise<TestMessageResult | undefined>;
+  sendTestMessage(profileId: string, modelId: string, signal: AbortSignal, prompts?: ManagerPrompts): Promise<TestMessageResult | undefined>;
   probeReasoning(profileId: string, modelId: string | undefined, signal: AbortSignal): Promise<EndpointManagerData>;
   toggleProfileEnabled(profileId: string): Promise<EndpointManagerData>;
   /** Live scheduler snapshot for the endpoint list; undefined when no daemon is running. */

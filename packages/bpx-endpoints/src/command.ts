@@ -52,7 +52,7 @@ import {
   ReadOnlyTextOverlay,
   type ModelOverlayChanges,
 } from "./tui.js";
-import type { DiscoveryCache, DoctorIssue, EndpointDiscoveryResult, FileLoadResult, ManagedConfig, ModelConfig, ModelsConfig, EndpointManagerData, EndpointManagerOperations, EndpointProfile, ProviderConfig as LocalProviderConfig, TestMessageResult } from "./types.js";
+import type { DiscoveryCache, DoctorIssue, EndpointDiscoveryResult, FileLoadResult, ManagedConfig, ModelConfig, ModelsConfig, EndpointManagerData, EndpointManagerOperations, EndpointProfile, ManagerPrompts, ProviderConfig as LocalProviderConfig, TestMessageResult } from "./types.js";
 
 interface LoadedState {
   managed: FileLoadResult<ManagedConfig>;
@@ -539,12 +539,12 @@ function endpointManagerOperations(pi: ExtensionAPI, ctx: ExtensionCommandContex
       await refreshCommand(pi, ctx, profileId, signal);
       return requiredEndpointManagerData(await loadEndpointManagerData(ctx));
     },
-    deleteProfile: async (profileId) => {
-      await deleteProfileFlow(pi, ctx, profileId);
+    deleteProfile: async (profileId, prompts) => {
+      await deleteProfileFlow(pi, ctx, profileId, prompts);
       return requiredEndpointManagerData(await loadEndpointManagerData(ctx));
     },
-    cloneProfile: async (profileId) => {
-      await cloneProfileFlow(pi, ctx, profileId);
+    cloneProfile: async (profileId, prompts) => {
+      await cloneProfileFlow(pi, ctx, profileId, prompts);
       return requiredEndpointManagerData(await loadEndpointManagerData(ctx));
     },
     saveModelChanges: async (profileId, changes) => {
@@ -555,8 +555,8 @@ function endpointManagerOperations(pi: ExtensionAPI, ctx: ExtensionCommandContex
       await editCustomOverrides(ctx);
       return requiredEndpointManagerData(await loadEndpointManagerData(ctx));
     },
-    sendTestMessage: async (profileId, modelId, signal) => {
-      return testSpecificProfileModel(pi, ctx, profileId, modelId, signal);
+    sendTestMessage: async (profileId, modelId, signal, prompts) => {
+      return testSpecificProfileModel(pi, ctx, profileId, modelId, signal, true, prompts);
     },
     probeReasoning: async (profileId, modelId, signal) => {
       await probeReasoningAndRegenerate(pi, ctx, profileId, modelId, signal);
@@ -626,15 +626,16 @@ function centeredOverlayOptions(maxWidth: number, minWidth: number): () => Overl
 }
 
 /** Duplicate an existing profile under a new id; common for same endpoint, different key/policy. */
-async function cloneProfileFlow(pi: ExtensionAPI, ctx: ExtensionCommandContext, profileId: string): Promise<void> {
+async function cloneProfileFlow(pi: ExtensionAPI, ctx: ExtensionCommandContext, profileId: string, prompts?: ManagerPrompts): Promise<void> {
   const paths = getConfigPaths();
   const loaded = await loadManagedConfig(paths);
   if (!loaded.value) return ctx.ui.notify(loaded.error ?? "No bpx-endpoints.json found", "error");
   const source = loaded.value.profiles[profileId];
   if (!source) return ctx.ui.notify(`Profile ${profileId} not found`, "error");
+  const askInput = prompts?.input ?? ((title: string, initial?: string) => ctx.ui.input(title, initial));
   let newId: string | undefined;
   while (true) {
-    newId = await ctx.ui.input("New profile id", `${profileId}-copy`);
+    newId = await askInput("New profile id", `${profileId}-copy`);
     if (newId === undefined) return;
     newId = newId.trim();
     if (!newId) continue;
@@ -656,12 +657,13 @@ async function cloneProfileFlow(pi: ExtensionAPI, ctx: ExtensionCommandContext, 
   }
 }
 
-async function deleteProfileFlow(pi: ExtensionAPI, ctx: ExtensionCommandContext, profileId: string): Promise<void> {
+async function deleteProfileFlow(pi: ExtensionAPI, ctx: ExtensionCommandContext, profileId: string, prompts?: ManagerPrompts): Promise<void> {
   if (isProfileInUse(ctx.model, profileId)) {
     ctx.ui.notify(`Cannot delete ${profileId}: the current session is using a model from this endpoint. Switch model first.`, "error");
     return;
   }
-  const ok = await ctx.ui.confirm("Delete Endpoint", `Delete ${profileId}? This removes the profile and its derived state.`);
+  const askConfirm = prompts?.confirm ?? ((title: string, message: string) => ctx.ui.confirm(title, message));
+  const ok = await askConfirm("Delete Endpoint", `Delete ${profileId}? This removes the profile, its cached models and its generated provider entry.`);
   if (!ok) return;
   const paths = getConfigPaths();
   const loaded = await loadManagedConfig(paths);
@@ -674,7 +676,7 @@ async function deleteProfileFlow(pi: ExtensionAPI, ctx: ExtensionCommandContext,
   ctx.ui.notify(`Deleted ${profileId}`, "info");
 }
 
-async function testSpecificProfileModel(pi: ExtensionAPI, ctx: ExtensionCommandContext, profileId: string, modelId: string, signal?: AbortSignal, offerSwitch = true): Promise<TestMessageResult | undefined> {
+async function testSpecificProfileModel(pi: ExtensionAPI, ctx: ExtensionCommandContext, profileId: string, modelId: string, signal?: AbortSignal, offerSwitch = true, prompts?: ManagerPrompts): Promise<TestMessageResult | undefined> {
   const paths = getConfigPaths();
   const profile = (await loadManagedConfig(paths)).value?.profiles[profileId];
   if (!profile) {
@@ -718,14 +720,14 @@ async function testSpecificProfileModel(pi: ExtensionAPI, ctx: ExtensionCommandC
     model: effectiveModel,
     fetch: queuedFetch,
     streamSimple: queuedStream,
-    confirm: (title, message) => ctx.ui.confirm(title, message),
+    confirm: prompts?.confirm ?? ((title: string, message: string) => ctx.ui.confirm(title, message)),
     notify: (message, type) => ctx.ui.notify(message, type),
   });
   await recordTestHealth(paths, profileId, modelId, result);
   if (result.status === "failed" && result.learnedEfforts?.length) {
     await persistLearnedEfforts(pi, ctx, paths, profileId, modelId, result.learnedEfforts, result.message);
   }
-  if (result.status === "success" && offerSwitch) await offerModelSwitch(pi, ctx, profileId, modelId);
+  if (result.status === "success" && offerSwitch) await offerModelSwitch(pi, ctx, profileId, modelId, prompts);
   return result;
 }
 
@@ -960,11 +962,12 @@ async function firstCachedModelId(profile: EndpointProfile): Promise<string | un
 }
 
 /** After a successful test, close the loop: offer to make the tested model the session model. */
-async function offerModelSwitch(pi: ExtensionAPI, ctx: ExtensionCommandContext, profileId: string, modelId: string): Promise<void> {
+async function offerModelSwitch(pi: ExtensionAPI, ctx: ExtensionCommandContext, profileId: string, modelId: string, prompts?: ManagerPrompts): Promise<void> {
   if (ctx.model?.provider === profileId && ctx.model?.id === modelId) return;
   const model = ctx.modelRegistry.find(profileId, modelId);
   if (!model) return;
-  const ok = await ctx.ui.confirm("Switch model?", `Use ${profileId}/${modelId} as the current session model?`);
+  const askConfirm = prompts?.confirm ?? ((title: string, message: string) => ctx.ui.confirm(title, message));
+  const ok = await askConfirm("Switch model?", `Use ${profileId}/${modelId} as the current session model?`);
   if (!ok) return;
   const switched = await pi.setModel(model);
   if (switched) ctx.ui.notify(`Switched current model to ${profileId}/${modelId}.`, "info");
