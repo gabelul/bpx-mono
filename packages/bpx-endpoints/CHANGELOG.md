@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.7](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.6...bpx-endpoints-v0.10.7) (2026-12-29)
+
+
+### Bug Fixes
+
+* **endpoints:** ask delete/clone/test questions inside the panel ([56fab07](https://github.com/gabelul/bpx-mono/commit/56fab07c97048acd44e41b462139fb12aa9ba452))
+
 ## [0.10.6](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.5...bpx-endpoints-v0.10.6) (2026-12-29)
 
 
