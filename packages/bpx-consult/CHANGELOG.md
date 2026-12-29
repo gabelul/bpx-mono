@@ -5,6 +5,13 @@ All notable changes to @booplex/bpx-consult are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1](https://github.com/gabelul/bpx-mono/compare/v1.0.0...v1.0.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* address advisor review on reasoning promotion, refresh truth, prompts ([192070a](https://github.com/gabelul/bpx-mono/commit/192070a750998ddcea806296052a315302421b43))
+
 ## [1.0.0](https://github.com/gabelul/bpx-mono/compare/v0.11.0...v1.0.0) (2026-09-24)
 
 
