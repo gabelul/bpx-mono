@@ -919,6 +919,7 @@ export class ModelManagerOverlay implements Component {
       sourceId: this.resolveSourceId(modelId),
       globalModelOverrides: this.input.globalModelOverrides,
       customWildcard: customWildcardOverride(this.pendingOverrides),
+      reasoningEvidence: migrateLegacyReasoningCache(this.input.cache.reasoning),
     });
   }
 

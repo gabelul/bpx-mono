@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { discoveryUrls, fetchWithRetry, parseEndpointModels, ProbeWorthyError, discoverEndpointModels, resolveProfileBaseUrl, refreshProfileCache } from "../src/refresh.js";
-import type { EndpointProfile, RuntimeCapabilities } from "../src/types.js";
+import type { BuiltInModelRecord, EndpointProfile, RuntimeCapabilities } from "../src/types.js";
 
 function profile(overrides: Partial<EndpointProfile> = {}): EndpointProfile {
   return {
@@ -257,6 +257,107 @@ describe("refreshProfileCache", () => {
     expect(candidate.sourceType).toBe("models.dev");
     expect(candidate.match).toBe("fuzzy");
     expect(candidate.model.cost.input).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// reasoning probe eligibility — ambiguous metadata is probed
+// ---------------------------------------------------------------------------
+
+function builtInModel(id: string, provider: string, reasoning: boolean): BuiltInModelRecord {
+  return {
+    id,
+    name: id,
+    provider,
+    api: "openai-completions",
+    reasoning,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 128000,
+    maxTokens: 16384,
+  };
+}
+
+const reasoningProfile = (overrides: Partial<EndpointProfile> = {}) =>
+  profile({ discovery: { mode: "endpoint", modelsPath: "/models", reasoningProbe: true }, ...overrides });
+
+describe("reasoning probe eligibility", () => {
+  it("probes a model whose chosen candidate says non-reasoning but a sibling candidate declares reasoning", async () => {
+    // pi:aaa sorts before pi:zzz, so the chosen candidate is the non-reasoning one.
+    const runtime: RuntimeCapabilities = {
+      adapters: ["openai-completions"],
+      builtInModels: [builtInModel("deepseek-x", "aaa", false), builtInModel("deepseek-x", "zzz", true)],
+    };
+    const posts: string[] = [];
+    const fetcher = async (_url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        posts.push(String(JSON.parse(String(init.body)).model));
+        return jsonResponse({ choices: [{ message: { content: "ok" } }] });
+      }
+      return jsonResponse({ data: [{ id: "deepseek-x" }] });
+    };
+    const cached = await refreshProfileCache({ profile: reasoningProfile(), runtime, modelsDevModels: [], fetcher });
+    expect(cached.models["deepseek-x"]!.candidates[0]!.model.reasoning).toBe(false);
+    expect(posts.length).toBe(8);
+    expect(cached.reasoning?.["deepseek-x"]!.accepted).toContain("low");
+  });
+
+  it("does not probe when every candidate agrees the model is non-reasoning", async () => {
+    const runtime: RuntimeCapabilities = { adapters: ["openai-completions"], builtInModels: [builtInModel("plain-x", "aaa", false)] };
+    let posts = 0;
+    const fetcher = async (_url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        posts += 1;
+        return jsonResponse({ choices: [] });
+      }
+      return jsonResponse({ data: [{ id: "plain-x" }] });
+    };
+    const cached = await refreshProfileCache({ profile: reasoningProfile(), runtime, modelsDevModels: [], fetcher });
+    expect(posts).toBe(0);
+    expect(cached.reasoning).toBeUndefined();
+  });
+
+  it("probes a non-reasoning catalog model when the profile override sets reasoning: true", async () => {
+    const runtime: RuntimeCapabilities = { adapters: ["openai-completions"], builtInModels: [builtInModel("plain-x", "aaa", false)] };
+    const posts: string[] = [];
+    const fetcher = async (_url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        posts.push(String(JSON.parse(String(init.body)).model));
+        return jsonResponse({ choices: [] });
+      }
+      return jsonResponse({ data: [{ id: "plain-x" }] });
+    };
+    const cached = await refreshProfileCache({
+      profile: reasoningProfile({ modelOverrides: { "plain-x": { reasoning: true } } }),
+      runtime,
+      modelsDevModels: [],
+      fetcher,
+    });
+    expect(posts.length).toBe(8);
+    expect(cached.reasoning?.["plain-x"]!.accepted).toContain("low");
+  });
+
+  it("skips an ambiguous model when the profile override sets reasoning: false", async () => {
+    const runtime: RuntimeCapabilities = {
+      adapters: ["openai-completions"],
+      builtInModels: [builtInModel("deepseek-x", "aaa", false), builtInModel("deepseek-x", "zzz", true)],
+    };
+    let posts = 0;
+    const fetcher = async (_url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        posts += 1;
+        return jsonResponse({ choices: [] });
+      }
+      return jsonResponse({ data: [{ id: "deepseek-x" }] });
+    };
+    const cached = await refreshProfileCache({
+      profile: reasoningProfile({ modelOverrides: { "deepseek-x": { reasoning: false } } }),
+      runtime,
+      modelsDevModels: [],
+      fetcher,
+    });
+    expect(posts).toBe(0);
+    expect(cached.reasoning).toBeUndefined();
   });
 });
 

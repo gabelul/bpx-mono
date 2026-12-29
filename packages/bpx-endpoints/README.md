@@ -455,6 +455,7 @@ OpenAI-compatible endpoints reject unknown `reasoning_effort` values, and pi's t
 
 - **Unknown endpoint** → a canonical `low`/`medium`/`high` map that no pi level can leak through.
 - **Live probe** (`discovery.reasoningProbe: true`, or `ctrl+r` in the models view) → tiny 1-token requests per candidate value (`low`/`medium`/`high`/`xhigh`/`minimal`/`none`, max 3 models per refresh) record which values the endpoint actually accepts, and the map picks the nearest accepted value for every pi level. Evidence caches per model — one model's result is never reused for its siblings.
+- **Ambiguous metadata is probed.** Equal-ranked metadata candidates tie-break alphabetically, so one provider row that says `reasoning: false` can hide a model every other row declares as reasoning. A model is probe-eligible when its chosen candidate is reasoning, when any non-fuzzy candidate declares reasoning, or when a profile model override sets `reasoning: true`. An explicit override `reasoning: false` opts the model out of probing.
 - **Error mining** → when a probe or test message 400s with an effort-specific rejection that *declares* its supported set ("Supported types are xhigh (default), medium, and low"), the declared values are mined and unioned into the map. A failed test message that teaches the profile something updates the map immediately.
 - **Manual override** (`reasoningEfforts: ["low", "medium"]`) → wins over probe results.
 - An endpoint that accepts *no* effort value registers its reasoning models as non-reasoning, with a doctor note pointing at the pi-native alternative (`compat.supportsReasoningEffort: false` + a `thinkingFormat`).
@@ -462,6 +463,8 @@ OpenAI-compatible endpoints reject unknown `reasoning_effort` values, and pi's t
 When the endpoint accepts `none`, pi's `off` level maps to it — a real zero-thinking setting, not "think a little".
 
 Precedence, explicit: your authored `thinkingLevelMap` (models.custom.json override) always wins. Complete maps pass through untouched; partial maps keep their authored entries — `null` values included, which pi hides from the level picker — and only missing keys are filled from the best evidence available. Then manual `reasoningEfforts`, then per-model probe evidence, then canonical.
+
+Probe evidence also promotes a model that metadata registered as non-reasoning: if the endpoint accepted (or advertised) any effort value, the generated model is registered as reasoning with the nearest map and the doctor notes it. A user-authored `reasoning: false` override is never overridden this way, and a model whose evidence is inconclusive stays non-reasoning. The Model Fields editor resolves the same policy, so it shows the same reasoning flag and map the generator emits.
 
 ## Keys, headers, and baseUrl references
 

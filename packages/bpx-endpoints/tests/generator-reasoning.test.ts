@@ -393,3 +393,64 @@ describe("evidence trust at generate time (advisor regressions)", () => {
     expect(firstModel(result).reasoning).toBe(true);
   });
 });
+
+describe("live evidence overrides a non-reasoning metadata candidate", () => {
+  it("promotes the model and maps the accepted efforts when the endpoint accepted reasoning_effort", () => {
+    const model = builtInModel("deepseek-v4.1-flash", { reasoning: false, input: ["text"] });
+    const probe = { ...reasoningProbe(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]), modelId: "deepseek-v4.1-flash" };
+    const result = generateModelsConfig(
+      config,
+      cache({ "endpoint-1": cachedProfile({ "deepseek-v4.1-flash": cachedModel("deepseek-v4.1-flash", model) }, { [probe.modelId]: probe }) }),
+      runtime([model]),
+    );
+    const generated = firstModel(result);
+    expect(generated.reasoning).toBe(true);
+    expect(generated.thinkingLevelMap).toEqual({ off: "none", minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" });
+    expect(result.issues.some((issue) => issue.code === "reasoning_policy" && /live evidence/i.test(issue.message))).toBe(true);
+  });
+
+  it("leaves the model non-reasoning when the endpoint cleanly rejected every effort value", () => {
+    const model = builtInModel("plain-model", { reasoning: false });
+    const probe = {
+      ...reasoningProbe(
+        [],
+        ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].map((value) => ({ value, status: 400, detail: "Unexpected reasoning effort low.", effortRelated: true })),
+      ),
+      modelId: "plain-model",
+    };
+    const result = generateModelsConfig(
+      config,
+      cache({ "endpoint-1": cachedProfile({ "plain-model": cachedModel("plain-model", model) }, { [probe.modelId]: probe }) }),
+      runtime([model]),
+    );
+    expect(firstModel(result).reasoning).toBe(false);
+    expect(firstModel(result).thinkingLevelMap).toBeUndefined();
+  });
+
+  it("does not promote when the endpoint evidence is inconclusive", () => {
+    const model = builtInModel("plain-model", { reasoning: false });
+    const probe = { ...reasoningProbe([], [{ value: "low", status: 400, detail: "model not found", effortRelated: false }]), modelId: "plain-model" };
+    const result = generateModelsConfig(
+      config,
+      cache({ "endpoint-1": cachedProfile({ "plain-model": cachedModel("plain-model", model) }, { [probe.modelId]: probe }) }),
+      runtime([model]),
+    );
+    expect(firstModel(result).reasoning).toBe(false);
+  });
+
+  it("never overrides a user-authored reasoning:false", () => {
+    const model = builtInModel("deepseek-v4.1-flash", { reasoning: false });
+    const probe = { ...reasoningProbe(["low", "medium", "high"]), modelId: "deepseek-v4.1-flash" };
+    const offConfig: ManagedConfig = {
+      version: 1,
+      profiles: { "endpoint-1": profile({ modelOverrides: { "deepseek-v4.1-flash": { reasoning: false } } }) },
+    };
+    const result = generateModelsConfig(
+      offConfig,
+      cache({ "endpoint-1": cachedProfile({ "deepseek-v4.1-flash": cachedModel("deepseek-v4.1-flash", model) }, { [probe.modelId]: probe }) }),
+      runtime([model]),
+    );
+    expect(firstModel(result).reasoning).toBe(false);
+    expect(firstModel(result).thinkingLevelMap).toBeUndefined();
+  });
+});

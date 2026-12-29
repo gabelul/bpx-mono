@@ -111,8 +111,10 @@ function buildModelsForProfile(
     // entries (including nulls, which pi renders as unsupported levels) must
     // survive every policy below.
     const overrideAuthoredMap = overrides.some((override) => "thinkingLevelMap" in override);
+    // An explicit reasoning toggle is user intent and outranks policy.
+    const reasoningAuthored = overrides.some((override) => "reasoning" in override);
     let model = applyModelOverride({ ...base, id: cachedModel.id, api }, ...overrides);
-    const reasoning = applyReasoningPolicy(model, profile, overrideAuthoredMap, profileReasoning?.[cachedModel.id]);
+    const reasoning = applyReasoningPolicy(model, profile, overrideAuthoredMap, profileReasoning?.[cachedModel.id], reasoningAuthored);
     model = reasoning.model;
     if (reasoning.note) notes.push({ modelId: cachedModel.id, note: reasoning.note });
     result.push(stripTransportFields(model));
@@ -131,20 +133,21 @@ function buildModelsForProfile(
  *    when available, otherwise the canonical set.
  * 2. Manual profile reasoningEfforts (user config, wins over probe by design).
  * 3. Per-model probe/mined evidence. Evidence is model-scoped: a sibling's
- *    accepted set is never reused.
+ *    accepted set is never reused. Evidence also promotes a model that
+ *    metadata registered as non-reasoning — see below.
  * 4. Canonical low/medium/high when nothing is known.
  */
-function applyReasoningPolicy(
+export function applyReasoningPolicy(
   model: ModelConfig,
   profile: EndpointProfile,
   overrideAuthoredMap: boolean,
   evidence: ReasoningProbeResult | undefined,
+  reasoningAuthored = false,
 ): { model: ModelConfig; note?: string } {
   // Effective API: a per-model override may route this model differently from
   // the profile default — policy and probe payloads must follow it.
   const effectiveApi = model.api ?? profile.api;
   if (effectiveApi !== "openai-completions" && effectiveApi !== "openai-responses") return { model };
-  if (!model.reasoning) return { model };
 
   // Evidence captured from a different endpoint identity (profile repointed,
   // front URL switched backends) is stale even when fresh in time.
@@ -163,6 +166,23 @@ function applyReasoningPolicy(
     !Number.isNaN(parsedAt) &&
     parsedAt <= nowMs &&
     nowMs - parsedAt <= REASONING_EVIDENCE_TTL_MS;
+
+  // Non-reasoning models are untouched EXCEPT when the endpoint's own evidence
+  // contradicts the metadata: candidate rows tie-break alphabetically, so the
+  // first match can be a provider that says reasoning:false for a model the
+  // endpoint demonstrably serves with reasoning_effort. Accepted or advertised
+  // efforts are primary evidence — they win over a third-party catalog claim.
+  // A user-authored reasoning flag is never overridden this way.
+  if (!model.reasoning) {
+    if (reasoningAuthored || !usableEvidence || evidence === undefined) return { model };
+    const derived = supportedEffortsFromResult(evidence);
+    if (!derived.efforts || derived.efforts.length === 0) return { model };
+    const built = buildReasoningModel({ reasoning: true, supportedEfforts: derived.efforts, inconclusive: derived.inconclusive });
+    return {
+      model: { ...model, reasoning: built.reasoning, thinkingLevelMap: built.map },
+      note: built.note ?? `Metadata registered this model as non-reasoning but the endpoint accepted ${derived.efforts.join("/")} for reasoning_effort — registered as reasoning from live evidence.`,
+    };
+  }
 
   if (overrideAuthoredMap && model.thinkingLevelMap !== undefined) {
     const authored = model.thinkingLevelMap;

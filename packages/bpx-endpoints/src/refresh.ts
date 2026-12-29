@@ -1,8 +1,9 @@
 import { exec } from "node:child_process";
 import { promisify } from "node:util";
 import { buildParameterCandidates, generatedDefaultModel } from "./candidates.js";
+import { MODEL_OVERRIDE_WILDCARD } from "./overrides.js";
 import { chatCompletionsUrl, effortRelatedRejection, extractSupportedEfforts, migrateLegacyReasoningCache, orderEfforts, PROBE_EFFORT_VALUES, REASONING_EVIDENCE_TTL_MS, responsesUrl } from "./reasoning.js";
-import type { CachedProfile, EndpointDiscoveryResult, EndpointModel, ModelsDevRecord, EndpointProfile, ReasoningProbeResult, RuntimeCapabilities } from "./types.js";
+import type { CachedModel, CachedProfile, EndpointDiscoveryResult, EndpointModel, ModelsDevRecord, EndpointProfile, ReasoningProbeResult, RuntimeCapabilities } from "./types.js";
 
 export type Fetcher = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -363,6 +364,25 @@ async function probeHeaders(profile: EndpointProfile): Promise<Record<string, st
 const REASONING_PROBE_MAX_MODELS = 3;
 
 
+/**
+ * Whether a model is worth probing for reasoning_effort support.
+ *
+ * The chosen candidate's flag is the primary signal, but equal-ranked
+ * candidates tie-break alphabetically by sourceId — so one provider row that
+ * says reasoning:false can hide a model every sibling declares as reasoning.
+ * Any non-fuzzy candidate claiming reasoning makes the flag uncertain, and the
+ * probe settles it empirically. An explicit user override on the model's
+ * reasoning field is intent, not uncertainty: it decides alone.
+ */
+function probeEligibleForReasoning(profile: EndpointProfile, model: CachedModel): boolean {
+  const overrideReasoning = profile.modelOverrides?.[model.id]?.reasoning ?? profile.modelOverrides?.[MODEL_OVERRIDE_WILDCARD]?.reasoning;
+  if (typeof overrideReasoning === "boolean") return overrideReasoning;
+  const configuredSource = profile.parameterSourceSelections?.[model.id];
+  const chosen = (configuredSource ? model.candidates.find((item) => item.sourceId === configuredSource) : undefined) ?? model.candidates[0];
+  if (chosen?.model.reasoning) return true;
+  return model.candidates.some((candidate) => candidate.match !== "fuzzy" && candidate.model.reasoning === true);
+}
+
 async function maybeProbeReasoning(input: {
   profile: EndpointProfile;
   models: CachedProfile["models"];
@@ -378,7 +398,7 @@ async function maybeProbeReasoning(input: {
   const previous = migrateLegacyReasoningCache(input.previousReasoning);
   const nowMs = (input.now ?? (() => new Date()))().getTime();
   const reasoningModels = Object.values(models)
-    .filter((model) => model.available && (model.candidates[0]?.model.reasoning ?? false))
+    .filter((model) => model.available && probeEligibleForReasoning(profile, model))
     // A per-model override can route this model over a different API: probing
     // it with the profile-API payload would attach wrong-API evidence to it.
     .filter((model) => (profile.modelOverrides?.[model.id]?.api ?? model.candidates[0]?.model.api ?? profile.api) === profile.api)

@@ -1,5 +1,5 @@
 import { baseModelForCandidate } from "./candidates.js";
-import { applyModelOverride } from "./generator.js";
+import { applyModelOverride, applyReasoningPolicy } from "./generator.js";
 import { MODEL_OVERRIDE_WILDCARD, managedModelOverrideLayers, sanitizeWildcardOverride } from "./overrides.js";
 import type {
   CachedModel,
@@ -8,6 +8,7 @@ import type {
   ModelsConfig,
   ParameterSourceCandidate,
   ParameterSourceType,
+  ReasoningProbeResult,
 } from "./types.js";
 
 export type ModelEditableField = "contextWindow" | "maxTokens" | "costInput" | "costOutput" | "reasoning" | "imageInput" | "api";
@@ -62,7 +63,8 @@ export function selectedSourceId(profile: EndpointProfile, modelId: string, pend
 
 /**
  * Build the model as it would be without the editable exact override:
- * chosen parameter source/default -> managed wildcard/exact layers -> custom wildcard.
+ * chosen parameter source/default -> managed wildcard/exact layers -> custom wildcard ->
+ * the reasoning policy (same evidence-driven promotion/demotion the generator applies).
  * The editable custom exact override is applied later by the caller.
  */
 export function resolveInheritedModel(input: {
@@ -71,16 +73,23 @@ export function resolveInheritedModel(input: {
   sourceId?: string;
   globalModelOverrides?: Record<string, Partial<ModelConfig>>;
   customWildcard?: Partial<ModelConfig>;
+  reasoningEvidence?: Record<string, ReasoningProbeResult>;
 }): ModelConfig {
-  const { profile, cacheModel, sourceId, globalModelOverrides, customWildcard } = input;
+  const { profile, cacheModel, sourceId, globalModelOverrides, customWildcard, reasoningEvidence } = input;
   const base = baseModelForCandidate(cacheModel, sourceId);
   const managedLayers = managedModelOverrideLayers(globalModelOverrides, profile, cacheModel.id);
   const sanitizedCustomWildcard = sanitizeWildcardOverride(customWildcard);
-  return applyModelOverride(
+  const layered = applyModelOverride(
     { ...base, id: cacheModel.id, api: profile.api },
     ...managedLayers,
     sanitizedCustomWildcard,
   );
+  // Authored intent is read from the managed layers only, like the generator:
+  // the editable custom exact override is applied after this.
+  const overrideAuthoredMap = managedLayers.some((layer) => "thinkingLevelMap" in layer);
+  const reasoningAuthored = managedLayers.some((layer) => "reasoning" in layer)
+    || (sanitizedCustomWildcard !== undefined && "reasoning" in sanitizedCustomWildcard);
+  return applyReasoningPolicy(layered, profile, overrideAuthoredMap, reasoningEvidence?.[cacheModel.id], reasoningAuthored).model;
 }
 
 export function effectiveModelWithOverride(inherited: ModelConfig, override: Partial<ModelConfig> | undefined): ModelConfig {

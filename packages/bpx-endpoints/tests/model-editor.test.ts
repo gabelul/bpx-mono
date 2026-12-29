@@ -220,3 +220,35 @@ describe("batch source grouping", () => {
     expect(findBatchSourceCandidate(third, piOpenAi)).toBeUndefined();
   });
 });
+
+describe("model editor reasoning agreement with the generator", () => {
+  it("shows a non-reasoning metadata model as reasoning when live evidence accepted efforts", () => {
+    const base = model("m", { reasoning: false });
+    const cache = cached("m", [candidate("pi:aaa:m", "pi-built-in", "aaa", base)]);
+    const p = profile();
+    const inherited = resolveInheritedModel({
+      profile: p,
+      cacheModel: cache,
+      reasoningEvidence: {
+        m: {
+          probedAt: new Date().toISOString(),
+          modelId: "m",
+          accepted: ["low", "high"],
+          rejected: [],
+          endpointIdentity: { api: "openai-completions", baseUrl: p.baseUrl },
+        },
+      },
+    });
+    expect(inherited.reasoning).toBe(true);
+    expect(inherited.thinkingLevelMap?.off).toBe("low");
+    expect(inherited.thinkingLevelMap?.medium).toBe("low");
+  });
+
+  it("keeps the inherited non-reasoning value when there is no evidence", () => {
+    const base = model("m", { reasoning: false });
+    const cache = cached("m", [candidate("pi:aaa:m", "pi-built-in", "aaa", base)]);
+    const inherited = resolveInheritedModel({ profile: profile(), cacheModel: cache });
+    expect(inherited.reasoning).toBe(false);
+    expect(inherited.thinkingLevelMap).toBeUndefined();
+  });
+});
