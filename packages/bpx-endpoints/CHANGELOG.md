@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.5](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.4...bpx-endpoints-v0.10.5) (2026-12-29)
+
+
+### Bug Fixes
+
+* **endpoints:** call the pasted key an API key, not a "literal" ([63b877b](https://github.com/gabelul/bpx-mono/commit/63b877b69d8263c44f22aeeb3400bac66ae58e06))
+
 ## [0.10.4](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.3...bpx-endpoints-v0.10.4) (2026-12-29)
 
 
