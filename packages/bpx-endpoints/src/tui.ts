@@ -1535,6 +1535,40 @@ function padLine(content: string, width: number): string {
   return ` ${padVisible(clipped, inner)} `;
 }
 
+/**
+ * Render a notice as wrapped lines instead of one clipped line.
+ *
+ * Errors that matter — a failed discovery, a rejected key, a save failure —
+ * carry the part that explains them at the END of the sentence, so truncating
+ * to one row hides the point. Lines are capped so a wall of text cannot push
+ * the key hints off the dialog; the cap is generous enough for the messages
+ * the extension actually emits.
+ */
+export function noticeLines(message: string, width: number, color: (text: string) => string, maxLines = 6): string[] {
+  const inner = Math.max(10, width - 4);
+  const padded = (text: string) => ` ${padVisible(text, inner)} `;
+  const words = message.replace(/\s+/g, " ").trim().split(" ").filter(Boolean);
+  const rows: string[] = [];
+  let current = "";
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (visibleWidth(candidate) <= inner) {
+      current = candidate;
+      continue;
+    }
+    if (current) rows.push(current);
+    current = word;
+  }
+  if (current) rows.push(current);
+  if (rows.length === 0) return [padded("")];
+  const kept = rows.slice(0, Math.max(1, maxLines));
+  const clippedTail = rows.length > kept.length;
+  return kept.map((row, index) => {
+    const text = index === kept.length - 1 && clippedTail ? `${row} …` : row;
+    return padded(color(truncateToWidth(text, inner)));
+  });
+}
+
 function titleWithHint(title: string, hint: string, innerWidth: number): string {
   if (!hint) return title;
   const gap = innerWidth - visibleWidth(title) - visibleWidth(hint);

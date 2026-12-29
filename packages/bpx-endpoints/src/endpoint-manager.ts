@@ -8,7 +8,7 @@ import { expandQueuedProviderRegistrations } from "./provider-registrations.js";
 import { effectiveEndpointQueueConfig, queueTransportDiagnostic, queueTransportMode } from "./queue-config.js";
 import { REQUEST_LIMIT_DEFAULTS, normalizeRequestLimitsConfig } from "./request-limits.js";
 import { normalizeRetryConfig, resolveEndpointRetryConfig } from "./retry-config.js";
-import { ModelManagerOverlay, boxBottom, boxTop, frameLine, overlayHeightBudget, plainOverlayTheme, type ModelOverlayChanges, type ModelOverlayState, type OverlayTheme } from "./tui.js";
+import { ModelManagerOverlay, boxBottom, boxTop, frameLine, noticeLines, overlayHeightBudget, plainOverlayTheme, type ModelOverlayChanges, type ModelOverlayState, type OverlayTheme } from "./tui.js";
 import type { SchedulerStatus } from "./scheduler/protocol.js";
 import type {
   EndpointDiscoveryResult,
@@ -421,7 +421,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     }
 
     lines.push(padLine("", width));
-    if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
+    if (this.notice) lines.push(...noticeLines(this.notice.message, width, noticeColor(t, this.notice.type)));
     lines.push(padLine(t.dim("enter models · a add · e edit · r refresh · t test · y clone · x delete · o on/off"), width));
     lines.push(padLine(t.dim("c advanced overrides (models.custom.json) · esc close"), width));
     return [
@@ -514,7 +514,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
       }
       lines.push(padLine("", width));
       if (this.busyMessage) lines.push(padLine(t.warning(`${this.busyMessage} · esc cancel`), width));
-      else if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
+      else if (this.notice) lines.push(...noticeLines(this.notice.message, width, noticeColor(t, this.notice.type)));
       else if (this.discardConfirm) lines.push(padLine(t.warning("Unsaved changes — esc again to discard, ctrl+s to save."), width));
       else if (this.presetProtocolPending) lines.push(padLine(t.warning("Confirm the preset API protocol before testing or saving."), width));
       else if (this.connectionResult && this.connectionFingerprint === this.currentConnectionFingerprint()) {
@@ -595,7 +595,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
       if (selected) selectedOptionLine = lines.length - 1;
     }
     lines.push(padLine("", width));
-    if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
+    if (this.notice) lines.push(...noticeLines(this.notice.message, width, noticeColor(t, this.notice.type)));
     lines.push(padLine(t.dim("enter select · esc back"), width));
     return [
       boxTop(width, t),
@@ -646,7 +646,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     if (ids.length === 0) lines.push(padLine(t.muted("No models were returned by discovery."), width));
     if (scrollLine) lines.push(padLine(t.muted(`  ${scrollLine}`), width));
     lines.push(padLine("", width));
-    if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
+    if (this.notice) lines.push(...noticeLines(this.notice.message, width, noticeColor(t, this.notice.type)));
     else {
       const existingInclude = this.draft.modelPolicy?.mode === "includeOnly" ? this.draft.modelPolicy.include ?? [] : [];
       const absentPreserved = existingInclude.filter((id) => !ids.includes(id));
@@ -1524,8 +1524,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     if (window.scrollLine) lines.push(padLine(t.dim(`  ${window.scrollLine}`), width));
     const transportIssue = queueTransportIssue(this.draft);
     lines.push(padLine("", width));
-    if (transportIssue) lines.push(padLine(t.warning(transportIssue), width));
-    else if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
+    if (transportIssue) lines.push(...noticeLines(transportIssue, width, t.warning));
+    else if (this.notice) lines.push(...noticeLines(this.notice.message, width, noticeColor(t, this.notice.type)));
     else if (remoteCoordinator && !this.draft.queueEnabled) {
       lines.push(padLine(t.warning("Inactive · queue disabled — remote coordinator settings are saved but unused until the queue is enabled."), width));
     } else if (remoteCoordinator) {
@@ -1696,7 +1696,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     }
     if (window.scrollLine) lines.push(padLine(t.dim(`  ${window.scrollLine}`), width));
     lines.push(padLine("", width));
-    if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
+    if (this.notice) lines.push(...noticeLines(this.notice.message, width, noticeColor(t, this.notice.type)));
     else lines.push(padLine(t.muted(this.fallbackSummary()), width));
     lines.push(padLine(t.dim(this.fallbackEditingIndex !== undefined ? "enter apply · esc cancel edit" : "esc back · enter edit/toggle · a pick · m manual · x remove · K/J move · ctrl+s save"), width));
     return [
@@ -2071,7 +2071,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     }
     if (scrollLine) lines.push(padLine(t.muted(`  ${scrollLine}`), width));
     lines.push(padLine("", width));
-    if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
+    if (this.notice) lines.push(...noticeLines(this.notice.message, width, noticeColor(t, this.notice.type)));
     else if (choices.length === 0) {
       lines.push(padLine(t.muted(query ? `No providers match "${query}".` : "No registered fallback providers. Enable or refresh another endpoint, or choose Manual entry below."), width));
     } else {
@@ -2134,7 +2134,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     }
     if (scrollLine) lines.push(padLine(t.muted(`  ${scrollLine}`), width));
     lines.push(padLine("", width));
-    if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
+    if (this.notice) lines.push(...noticeLines(this.notice.message, width, noticeColor(t, this.notice.type)));
     else if (choices.length === 0) {
       lines.push(padLine(t.muted(query ? `No models match "${query}".` : `No registered enabled models for ${provider.logicalId}.`), width));
     } else {
@@ -2253,8 +2253,8 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     if (window.scrollLine) lines.push(padLine(t.dim(`  ${window.scrollLine}`), width));
     const coordinatorTransportIssue = remoteCoordinatorTransportIssue(this.draft);
     lines.push(padLine("", width));
-    if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
-    else if (coordinatorTransportIssue) lines.push(padLine(t.warning(coordinatorTransportIssue), width));
+    if (this.notice) lines.push(...noticeLines(this.notice.message, width, noticeColor(t, this.notice.type)));
+    else if (coordinatorTransportIssue) lines.push(...noticeLines(coordinatorTransportIssue, width, t.warning));
     else if (this.draft.queueCoordinatorMode !== "remote") {
       lines.push(padLine(t.muted("Local scheduler selected. Switch Mode to Remote to save queue.coordinator settings."), width));
     } else if (!this.draft.queueEnabled) {
@@ -2402,7 +2402,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     }
     if (window.scrollLine) lines.push(padLine(t.dim(`  ${window.scrollLine}`), width));
     lines.push(padLine("", width));
-    if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
+    if (this.notice) lines.push(...noticeLines(this.notice.message, width, noticeColor(t, this.notice.type)));
     else if (!this.draft.requestLimits) {
       lines.push(padLine(t.muted("No profile requestLimits; a model inputLimits.maxRequestBytes cap still applies when present."), width));
     } else if (this.draft.requestLimits.enabled === false) {
@@ -2453,7 +2453,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     if (window.scrollLine) lines.push(padLine(t.dim(`  ${window.scrollLine}`), width));
     const retry = resolveEndpointRetryConfig({ retry: this.draft.retry });
     lines.push(padLine("", width));
-    if (this.notice) lines.push(padLine(noticeColor(t, this.notice.type)(this.notice.message), width));
+    if (this.notice) lines.push(...noticeLines(this.notice.message, width, noticeColor(t, this.notice.type)));
     else if (this.draft.queueEnabled) {
       lines.push(padLine(t.warning("Inactive · queue enabled — the scheduler owns retry policy. These settings apply when the queue is disabled."), width));
     } else if (!this.draft.retry) {

@@ -129,7 +129,19 @@ async function discoverFromUrl(profile: EndpointProfile, url: string, fetcher: F
   } catch (error) {
     throw describeDiscoveryFetchError(profile, url, error);
   }
-  if (!response.ok) throw endpointDiscoveryHttpError(profile.id, response.status, url, profile.apiKey);
+  if (!response.ok) {
+    // Never echo the key back: a provider that repeats the credential in its
+    // error body would otherwise put it in the dialog and in copied output.
+    const snippet = await responseBodySnippet(response);
+    const resolvedKey = await resolveApiKey(profile.apiKey, profile.id).catch(() => undefined);
+    throw endpointDiscoveryHttpError(
+      profile.id,
+      response.status,
+      url,
+      profile.apiKey,
+      snippet === undefined ? undefined : resolvedKey ? snippet.split(resolvedKey).join("********") : snippet,
+    );
+  }
   let payload: unknown;
   try {
     payload = (await response.json()) as unknown;
@@ -176,18 +188,34 @@ export async function fetchWithRetry(input: {
   throw lastError instanceof Error ? lastError : new Error(`Request to ${url} failed`);
 }
 
-export function endpointDiscoveryHttpError(profileId: string, status: number, url: string, apiKey?: string): Error {
+/**
+ * The provider's own words about a failed discovery request. "HTTP 401" says
+ * nothing; "invalid_api_key" or "key not authorized for /models" says whether
+ * the key is wrong, expired, or simply not allowed to list models. Bounded so a
+ * stray HTML error page cannot flood the dialog.
+ */
+async function responseBodySnippet(response: Response): Promise<string | undefined> {
+  try {
+    const text = (await response.text()).replace(/\s+/g, " ").trim();
+    if (!text) return undefined;
+    return text.length > 200 ? `${text.slice(0, 200)}…` : text;
+  } catch {
+    return undefined;
+  }
+}
+export function endpointDiscoveryHttpError(profileId: string, status: number, url: string, apiKey?: string, body?: string): Error {
+  const detail = body ? ` Server said: ${body}` : "";
   if (status === 401 || status === 403) {
-    return new Error(`Endpoint model discovery failed for ${profileId}: HTTP ${status}. Check the apiKey source (${apiKeySourceDescription(apiKey)}).`);
+    return new Error(`Endpoint model discovery failed for ${profileId}: HTTP ${status} at ${url}.${detail} Check the apiKey source (${apiKeySourceDescription(apiKey)}).`);
   }
   if (status === 404) {
     const v1Hint = /\/v\d+(?:\/|$)/.test(url) ? "" : " Many OpenAI-compatible endpoints need a /v1 segment in baseUrl.";
-    return new ProbeWorthyError(`Endpoint model discovery failed for ${profileId}: HTTP ${status} at ${url}. Check baseUrl and discovery.modelsPath.${v1Hint}`);
+    return new ProbeWorthyError(`Endpoint model discovery failed for ${profileId}: HTTP ${status} at ${url}.${detail} Check baseUrl and discovery.modelsPath.${v1Hint}`);
   }
   if (status === 429) {
-    return new Error(`Endpoint model discovery failed for ${profileId}: HTTP 429 rate limited at ${url}. Wait and retry, or check your plan/quota.`);
+    return new Error(`Endpoint model discovery failed for ${profileId}: HTTP 429 rate limited at ${url}.${detail} Wait and retry, or check your plan/quota.`);
   }
-  return new Error(`Endpoint model discovery failed for ${profileId}: HTTP ${status} at ${url}`);
+  return new Error(`Endpoint model discovery failed for ${profileId}: HTTP ${status} at ${url}.${detail}`);
 }
 
 export function endpointDiscoveryFetchError(profile: EndpointProfile, url: string, _signal: AbortSignal, error: unknown): Error {

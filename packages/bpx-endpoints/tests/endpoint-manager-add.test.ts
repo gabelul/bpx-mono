@@ -71,6 +71,15 @@ function clearInput(overlay: EndpointManagerSessionOverlay, chars = 60): void {
   for (let i = 0; i < chars; i += 1) overlay.handleInput("\x7f");
 }
 
+function selectFieldForWidth(overlay: EndpointManagerSessionOverlay, label: string, width: number): void {
+  overlay.handleInput("1");
+  for (let i = 0; i < 45; i += 1) {
+    if (overlay.render(width).join("\n").includes(`→ ${label}`)) return;
+    overlay.handleInput("j");
+  }
+  throw new Error(`Could not select field ${label}`);
+}
+
 function selectField(overlay: EndpointManagerSessionOverlay, label: string): void {
   overlay.handleInput("1"); // jump to Connection section first
   for (let i = 0; i < 45; i += 1) {
@@ -411,5 +420,40 @@ describe("Endpoint Manager discovered models preview", () => {
     m.overlay.handleInput("\x13");
     await settle();
     expect(saved?.modelPolicy).toEqual({ mode: "includeOnly", include: ["alpha", "beta", "gamma", "old-absent"] });
+  });
+});
+
+describe("connection test errors are shown in full", () => {
+  it("wraps a long discovery failure instead of clipping it mid-sentence", async () => {
+    const message =
+      "Endpoint model discovery failed for limitless: HTTP 401 at https://reseller.neonode.cloud/v1/models. Server said: {\"error\":{\"message\":\"invalid api key\"}} Check the apiKey source (literal key). This only tests model discovery; the chat protocol may still work. Switch Model discovery to Manual model IDs if this endpoint does not expose /models.";
+    const m = createManager({ initialView: "add", testConnection: async () => { throw new Error(message); } });
+    selectField(m.overlay, "API protocol");
+    m.overlay.handleInput("\r");
+    m.overlay.handleInput("\r"); // Confirm openai-completions.
+    m.overlay.handleInput("\x14"); // ctrl+t test connection
+    await settle();
+    const view = m.render();
+    expect(view).toContain("HTTP 401 at https://reseller.neonode.cloud/v1/models.");
+    expect(view).toContain("invalid api key");
+    // The tail is the part that says what to do next — it must survive.
+    expect(view).toContain("Manual model IDs");
+  });
+
+  it("wraps inside the dialog at a narrow width, keeping the whole hint", async () => {
+    const message =
+      "Endpoint model discovery failed for limitless: HTTP 401 at https://reseller.neonode.cloud/v1/models. Server said: {\"error\":{\"message\":\"invalid api key\"}} Check the apiKey source (literal key). This only tests model discovery; the chat protocol may still work. Switch Model discovery to Manual model IDs if this endpoint does not expose /models.";
+    const m = createManager({ initialView: "add", testConnection: async () => { throw new Error(message); } });
+    selectFieldForWidth(m.overlay, "API protocol", 72);
+    m.overlay.handleInput("\r");
+    m.overlay.handleInput("\r");
+    m.overlay.handleInput("\x14");
+    await settle();
+    const lines = m.overlay.render(72);
+    const widest = Math.max(...lines.map((line) => line.length));
+    expect(widest).toBeLessThanOrEqual(80); // dialog minWidth wins over the requested 72
+    const noticeRows = lines.filter((line) => /HTTP 401|Server said|apiKey source|Manual model IDs/.test(line));
+    expect(noticeRows.length).toBeGreaterThan(1);
+    expect(lines.join("\n")).toContain("Manual model IDs");
   });
 });

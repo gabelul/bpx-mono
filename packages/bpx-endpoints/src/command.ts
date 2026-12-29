@@ -608,7 +608,7 @@ async function resolveInferenceProbeFetcher(
 function describeConnectionTestFailure(profile: EndpointProfile, error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   if (profile.discovery.mode === "endpoint" && /HTTP (?:400|401|403|404)|Unsupported \/models response shape|non-JSON/i.test(message)) {
-    return `${message} This only tests model discovery; the chat protocol may still work. Switch Model discovery to Manual model IDs if this endpoint does not expose /models.`;
+    return `${message} Discovery only — if this endpoint has no /models, switch Model discovery to Manual model IDs.`;
   }
   return message;
 }

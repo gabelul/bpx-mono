@@ -156,6 +156,38 @@ describe("discoverEndpointModels", () => {
     expect(calls).toEqual(["http://localhost:1234/v1/models"]);
   });
 
+  it("includes the endpoint's own error body and URL on auth failures", async () => {
+    const fetcher = async () =>
+      new Response(JSON.stringify({ error: { message: "invalid api key", type: "authentication_error" } }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      });
+    const error = await discoverEndpointModels(profile({ apiKey: "sk-literal" }), fetcher).then(
+      () => undefined,
+      (thrown: unknown) => thrown as Error,
+    );
+    expect(error?.message).toContain("HTTP 401");
+    expect(error?.message).toContain("http://localhost:1234/v1/models");
+    expect(error?.message).toContain("invalid api key");
+    expect(error?.message).toContain("literal key");
+  });
+
+  it("never echoes the key back when the endpoint repeats it in the error body", async () => {
+    const secret = "sk-test-abcdef123456789";
+    const fetcher = async (_url: string, init?: RequestInit) =>
+      new Response(JSON.stringify({ error: { message: `Incorrect API key provided: ${secret}` } }), {
+        status: 401,
+        headers: { "content-type": "application/json", ...(init?.headers as Record<string, string>) },
+      });
+    const error = await discoverEndpointModels(profile({ apiKey: secret }), fetcher).then(
+      () => undefined,
+      (thrown: unknown) => thrown as Error,
+    );
+    expect(error?.message).toContain("HTTP 401");
+    expect(error?.message).not.toContain(secret);
+    expect(error?.message).toContain("********");
+  });
+
   it("returns an empty result without probing when only one URL is configured", async () => {
     const fetcher = async () => jsonResponse({ data: [] });
     const result = await discoverEndpointModels(profile(), fetcher);
