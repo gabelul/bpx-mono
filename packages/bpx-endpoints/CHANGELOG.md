@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.3](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.2...bpx-endpoints-v0.10.3) (2026-12-29)
+
+
+### Bug Fixes
+
+* **endpoints:** never echo the apiKey in discovery errors ([201ab9e](https://github.com/gabelul/bpx-mono/commit/201ab9ee6d69c48a9aa42ef41a6b94c95cb87c76))
+
 ## [0.10.2](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.1...bpx-endpoints-v0.10.2) (2026-12-29)
 
 
