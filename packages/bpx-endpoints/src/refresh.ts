@@ -2,6 +2,7 @@ import { exec } from "node:child_process";
 import { promisify } from "node:util";
 import { buildParameterCandidates, generatedDefaultModel } from "./candidates.js";
 import { MODEL_OVERRIDE_WILDCARD } from "./overrides.js";
+import { maskSecret } from "./redact.js";
 import { chatCompletionsUrl, effortRelatedRejection, extractSupportedEfforts, migrateLegacyReasoningCache, orderEfforts, PROBE_EFFORT_VALUES, REASONING_EVIDENCE_TTL_MS, responsesUrl } from "./reasoning.js";
 import type { CachedModel, CachedProfile, EndpointDiscoveryResult, EndpointModel, ModelsDevRecord, EndpointProfile, ReasoningProbeResult, RuntimeCapabilities } from "./types.js";
 
@@ -44,17 +45,30 @@ export async function resolveProfileBaseUrl(profile: { id: string; baseUrl: stri
   });
 }
 
+/**
+ * A "$NAME" that is not really a variable name is a literal secret someone
+ * prefixed with "$" — common when copying a key out of a shell snippet. Report
+ * the mistake without printing the value: these messages reach dialogs, logs
+ * and pasted issues.
+ */
+function unsetReferenceMessage(profileId: string, varName: string, field: string): string {
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(varName)) {
+    return `Profile ${profileId}: environment variable ${varName} referenced by ${field} is not set or empty`;
+  }
+  return `Profile ${profileId}: ${field} starts with $, so it is read as an environment-variable reference, but "${maskSecret(varName)}" is not a variable name. Set it as $NAME (an env var) or remove the leading $ from the literal value.`;
+}
+
 async function resolveValueReference(value: string, profileId: string, field: string): Promise<string> {
   if (value.startsWith("${") && value.endsWith("}")) {
     const varName = value.slice(2, -1).trim();
     const resolved = process.env[varName];
-    if (!resolved) throw new Error(`Profile ${profileId}: environment variable ${varName} referenced by ${field} is not set or empty`);
+    if (!resolved) throw new Error(unsetReferenceMessage(profileId, varName, field));
     return resolved;
   }
   if (value.startsWith("$")) {
     const varName = value.slice(1).trim();
     const resolved = process.env[varName];
-    if (!resolved) throw new Error(`Profile ${profileId}: environment variable ${varName} referenced by ${field} is not set or empty`);
+    if (!resolved) throw new Error(unsetReferenceMessage(profileId, varName, field));
     return resolved;
   }
   if (value.startsWith("!")) {

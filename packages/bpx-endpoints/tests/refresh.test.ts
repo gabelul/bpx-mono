@@ -498,6 +498,27 @@ describe("resolveProfileBaseUrl", () => {
     }
   });
 
+  it("explains a $-prefixed literal apiKey without printing the secret", async () => {
+    const { resolveApiKey } = await import("../src/refresh.js");
+    const secret = "sk-res-5e8b0608e6972b307c8b3954fc71e9a57740ec1ded3d859ffbd327bb924d8272";
+    const error = await resolveApiKey(`$${secret}`, "p").then(
+      () => undefined,
+      (thrown: unknown) => thrown as Error,
+    );
+    expect(error?.message).toContain("is not a variable name");
+    expect(error?.message).toContain("remove the leading $");
+    expect(error?.message).not.toContain(secret);
+  });
+
+  it("never prints the secret from a mid-URL $ token either", async () => {
+    delete process.env["sk"];
+    const error = await resolveProfileBaseUrl({ id: "p", baseUrl: "http://$sk-res-5e8b0608/v1" }).then(
+      () => undefined,
+      (thrown: unknown) => thrown as Error,
+    );
+    expect(error?.message).not.toContain("5e8b0608");
+  });
+
   it("throws a profile-scoped error when the referenced variable is unset", async () => {
     delete process.env.BPX_TEST_MISSING;
     await expect(resolveProfileBaseUrl({ id: "p", baseUrl: "http://$BPX_TEST_MISSING/v1" })).rejects.toThrow(/BPX_TEST_MISSING referenced by baseUrl/);
