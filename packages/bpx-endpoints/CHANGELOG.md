@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.4](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.3...bpx-endpoints-v0.10.4) (2026-12-29)
+
+
+### Bug Fixes
+
+* **endpoints:** explain a $-prefixed literal key without echoing it ([2257fd0](https://github.com/gabelul/bpx-mono/commit/2257fd0eba5463d2234f5af3d7372b3fcc59115d))
+
 ## [0.10.3](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.2...bpx-endpoints-v0.10.3) (2026-12-29)
 
 
