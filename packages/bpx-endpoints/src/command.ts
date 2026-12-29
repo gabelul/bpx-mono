@@ -1127,14 +1127,6 @@ export async function saveEndpointProfile(
   await writeManagedConfig(paths, config);
 
   const runtime = filterRuntimeProviderModels(getRuntimeCapabilities(ctx), Object.keys(config.profiles));
-  let modelsDevModels: Awaited<ReturnType<typeof fetchModelsDevCatalogCached>>["records"] = [];
-  try {
-    const modelsDev = await fetchModelsDevCatalogCached({ paths, fetcher: fetchWithSignal(signal) });
-    modelsDevModels = modelsDev.records;
-    if (modelsDev.warning) ctx.ui.notify(modelsDev.warning, "warning");
-  } catch (error) {
-    ctx.ui.notify(`models.dev sync failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
-  }
   const previousCache = (await loadCache(paths)).value ?? { version: 1, profiles: {} };
   const nextCache: DiscoveryCache = { version: 1, profiles: { ...previousCache.profiles } };
   if (!profile.enabled) {
@@ -1144,6 +1136,16 @@ export async function saveEndpointProfile(
     // talk to an endpoint that is off.
     ctx.ui.notify(`Saved ${profile.id} without contacting it — the profile is disabled. Enable it, then refresh to discover models.`, "info");
   } else {
+    // The catalog sync is only useful for discovery; a disabled profile saves
+    // without any outbound request at all.
+    let modelsDevModels: Awaited<ReturnType<typeof fetchModelsDevCatalogCached>>["records"] = [];
+    try {
+      const modelsDev = await fetchModelsDevCatalogCached({ paths, fetcher: fetchWithSignal(signal) });
+      modelsDevModels = modelsDev.records;
+      if (modelsDev.warning) ctx.ui.notify(modelsDev.warning, "warning");
+    } catch (error) {
+      ctx.ui.notify(`models.dev sync failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
+    }
     const saveIdleTimeoutMs = config.settings?.schedulerIdleTimeoutMs ?? DEFAULT_SCHEDULER_IDLE_MS;
     const saveProbe = await resolveInferenceProbeFetcher(profile, saveIdleTimeoutMs, signal);
     if (saveProbe.error) {

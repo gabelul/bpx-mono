@@ -85,7 +85,8 @@ describe("CLI backend — engineered branches", () => {
 			// and the parent records pids (plus its own TERM handler) after that —
 			// so "descendant survived SIGTERM" cannot pass by luck.
 			const redirect = stdio === "inherit" ? "" : " </dev/null >/dev/null 2>&1";
-			writeFileSync(binary, `#!/bin/sh\nready="$1.ready"\nsh -c 'trap "" TERM; : > "$1"; while :; do sleep 1; done' sh "$ready"${redirect} &\nchild=$!\nwhile [ ! -f "$ready" ]; do sleep 0.01; done\ntrap 'printf term > "$1.term"; exit 0' TERM\nprintf '{"parent":%d,"child":%d}' "$$" "$child" > "$1"\nwhile :; do sleep 1; done\n`);
+			// Same fixture as the control below, plus the stdio redirection variant.
+			writeFileSync(binary, treeFixture.replace('"$ready" &', `"$ready"${redirect} &`));
 			chmodSync(binary, 0o755);
 			const result = await callCliAdvisor({ systemPrompt: "advisor", messages: baseMessages as never,
 				backend: { type: "cli", command: binary, args: [pidFile, stdio], timeoutMs: 800 }, signal: undefined });
@@ -101,34 +102,43 @@ describe("CLI backend — engineered branches", () => {
 		}
 	}, 10_000);
 
-	it("control: the descendant fixture needs a group SIGKILL, not just SIGTERM", async () => {
-		// Proves what the two tests above measure: terminating only the parent
-		// leaves the TERM-ignoring descendant alive, so their pass results really
-		// depend on the library's process-group escalation.
+	// Fixture shared by the kill tests and their control: parent installs its TERM
+	// handler, descendant ignores TERM and only publishes readiness afterwards.
+	const treeFixture = `#!/bin/sh\nready="$1.ready"\nsh -c 'trap "" TERM; : > "$1"; while :; do sleep 1; done' sh "$ready" &\nchild=$!\nwhile [ ! -f "$ready" ]; do sleep 0.01; done\ntrap 'printf term > "$1.term"; exit 0' TERM\nprintf '{"parent":%d,"child":%d}' "$$" "$child" > "$1"\nwhile :; do sleep 1; done\n`;
+
+	it.skipIf(process.platform === "win32")("control: the descendant survives a group SIGTERM, so cleanup needs SIGKILL", async () => {
+		// Same fixture, same signals the backend uses (-pgid). Proves the two kill
+		// tests above cannot pass without the SIGKILL escalation: group SIGTERM
+		// leaves the descendant alive.
 		const dir = mkdtempSync(join(tmpdir(), "bpx-cli-tree-control-"));
 		const binary = join(dir, "parent");
 		const pidFile = join(dir, "pids");
 		let descendant: number | undefined;
-		let parent: number | undefined;
+		let child: ReturnType<typeof spawn> | undefined;
 		try {
-			writeFileSync(binary, `#!/bin/sh\nready="$1.ready"\nsh -c 'trap "" TERM; : > "$1"; while :; do sleep 1; done' sh "$ready" &\nchild=$!\nwhile [ ! -f "$ready" ]; do sleep 0.01; done\ntrap 'exit 0' TERM\nprintf '{"parent":%d,"child":%d}' "$$" "$child" > "$1"\nwhile :; do sleep 1; done\n`);
+			writeFileSync(binary, treeFixture);
 			chmodSync(binary, 0o755);
-			const child = spawn(binary, [pidFile, "inherit"], { stdio: "ignore" });
+			child = spawn(binary, [pidFile], { stdio: "ignore", detached: true });
+			const groupId = child.pid;
+			expect(groupId).toBeGreaterThan(1);
 			await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 20_000, interval: 25 });
 			const pids = JSON.parse(readFileSync(pidFile, "utf8")) as { parent: number; child: number };
-			parent = pids.parent;
+			expect(pids.parent).toBe(groupId); // the recorded parent IS the group leader
 			descendant = pids.child;
-			process.kill(parent, "SIGTERM"); // parent only, exactly what a naive cleanup does
-			await vi.waitFor(() => expect(() => process.kill(parent!, 0)).toThrow(), { timeout: 5_000, interval: 25 });
-			await new Promise((resolve) => setTimeout(resolve, 150));
-			expect(() => process.kill(descendant!, 0)).not.toThrow(); // still alive
+
+			process.kill(-groupId!, "SIGTERM"); // group signal, parent only handles it
+
+			await vi.waitFor(() => expect(() => process.kill(groupId!, 0)).toThrow(), { timeout: 5_000, interval: 25 });
+			expect(readFileSync(`${pidFile}.term`, "utf8")).toBe("term"); // parent took its TERM path
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			expect(() => process.kill(descendant!, 0)).not.toThrow(); // descendant ignored it
 		} finally {
+			// Cleanup with the escalation the backend performs.
+			if (child?.pid) { try { process.kill(-child.pid, "SIGKILL"); } catch { /* gone */ } }
 			if (descendant !== undefined && descendant > 1) {
-				try { process.kill(descendant, "SIGKILL"); } catch { /* already gone */ }
+				try { process.kill(descendant, "SIGKILL"); } catch { /* gone */ }
 			}
-			if (parent !== undefined && parent > 1) {
-				try { process.kill(parent, "SIGKILL"); } catch { /* already gone */ }
-			}
+			await new Promise((resolve) => setTimeout(resolve, 50));
 			rmSync(dir, { recursive: true, force: true });
 		}
 	}, 30_000);

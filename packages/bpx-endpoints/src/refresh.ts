@@ -73,15 +73,14 @@ async function resolveValueReference(value: string, profileId: string, field: st
   }
   if (value.startsWith("!")) {
     const command = value.slice(1).trim();
-    // A command reference is the one shape that can carry a secret inside its
-    // own text (`!echo sk-live-...`), and its stderr can echo one too. Errors
-    // name the program and the exit code only: enough to go and run it, nothing
-    // to paste into an issue.
-    const program = command.split(/\s+/)[0] ?? "command";
+    // Command text, its arguments and its stderr can all hold a credential, and
+    // even the first shell word can (`!TOKEN=... op read`). Report only what is
+    // safe: which field failed and how. Rerunning the command is the diagnostic.
+    const hidden = "Command text and output are hidden because they may contain a credential.";
     try {
       const { stdout } = await execAsync(command, { encoding: "utf8", timeout: 10_000 });
       const result = stdout.trim();
-      if (!result) throw new Error(`Profile ${profileId}: the ${field} command (${program}) returned empty output`);
+      if (!result) throw new Error(`Profile ${profileId}: the ${field} command succeeded but printed nothing. ${hidden}`);
       return result;
     } catch (error) {
       if (error instanceof Error && error.message.startsWith("Profile ")) throw error;
@@ -89,9 +88,7 @@ async function resolveValueReference(value: string, profileId: string, field: st
       const reason = failed.killed || failed.signal
         ? `was killed (${failed.signal ?? "timeout"})`
         : `exited ${failed.code ?? "with an error"}`;
-      throw new Error(
-        `Profile ${profileId}: the ${field} command (${program}) ${reason}. Run it yourself to see why; its output is not included in case it contains a credential.`,
-      );
+      throw new Error(`Profile ${profileId}: the ${field} command ${reason}. Run it yourself to see why. ${hidden}`);
     }
   }
   return value;
@@ -124,6 +121,27 @@ export function discoveryUrls(profile: EndpointProfile, hintUrl?: string): strin
     }
   }
   return urls;
+}
+
+/**
+ * Reuse last refresh's discovery URL only while it still belongs to this
+ * endpoint. A profile repointed at a new host must not carry the old host's URL
+ * into the next request: that would ship the new credentials to the old host and
+ * cache another server's models.
+ */
+async function sameOriginHint(profile: EndpointProfile, previousUrl: string | undefined): Promise<string | undefined> {
+  if (!previousUrl) return undefined;
+  let baseUrl: string;
+  try {
+    baseUrl = await resolveProfileBaseUrl(profile);
+  } catch {
+    return undefined;
+  }
+  try {
+    return new URL(previousUrl).origin === new URL(baseUrl).origin ? previousUrl : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export async function discoverEndpointModels(profile: EndpointProfile, fetcher: Fetcher = fetch, hintUrl?: string): Promise<EndpointDiscoveryResult> {
@@ -535,7 +553,7 @@ export async function refreshProfileCache(input: {
   const discovery = input.discoveryResult ??
     (input.profile.discovery.mode === "manual"
       ? { models: input.profile.discovery.modelIds?.map((id): EndpointModel => ({ id, available: true })) ?? [], warnings: [] }
-      : await discoverEndpointModels(input.profile, input.fetcher ?? fetch, input.previous?.discoveryUrl));
+      : await discoverEndpointModels(input.profile, input.fetcher ?? fetch, await sameOriginHint(input.profile, input.previous?.discoveryUrl)));
   const endpointModels = discovery.models;
   const warnings: string[] = [...discovery.warnings];
   const models: CachedProfile["models"] = {};

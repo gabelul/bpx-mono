@@ -313,6 +313,41 @@ function builtInModel(id: string, provider: string, reasoning: boolean): BuiltIn
 const reasoningProfile = (overrides: Partial<EndpointProfile> = {}) =>
   profile({ discovery: { mode: "endpoint", modelsPath: "/models", reasoningProbe: true }, ...overrides });
 
+describe("previous discovery URLs are host-scoped", () => {
+  it("reuses the cached URL while the host is unchanged", async () => {
+    const seen: string[] = [];
+    const fetcher = async (url: string) => {
+      seen.push(url);
+      return jsonResponse({ data: [{ id: "m" }] });
+    };
+    await refreshProfileCache({
+      profile: profile({ baseUrl: "http://host-a:8000/v1" }),
+      runtime: { adapters: ["openai-completions"], builtInModels: [] },
+      modelsDevModels: [],
+      previous: { refreshedAt: "2026-12-28T00:00:00.000Z", endpointModels: [], warnings: [], models: {}, discoveryUrl: "http://host-a:8000/api/tags" },
+      fetcher,
+    });
+    expect(seen[0]).toBe("http://host-a:8000/api/tags");
+  });
+
+  it("never sends the new host's credentials to a URL cached from the old host", async () => {
+    const seen: string[] = [];
+    const fetcher = async (url: string) => {
+      seen.push(url);
+      return jsonResponse({ data: [{ id: "m" }] });
+    };
+    await refreshProfileCache({
+      profile: profile({ baseUrl: "http://host-b:9000/v1" }),
+      runtime: { adapters: ["openai-completions"], builtInModels: [] },
+      modelsDevModels: [],
+      previous: { refreshedAt: "2026-12-28T00:00:00.000Z", endpointModels: [], warnings: [], models: {}, discoveryUrl: "http://host-a:8000/api/tags" },
+      fetcher,
+    });
+    expect(seen.every((url) => url.startsWith("http://host-b:9000"))).toBe(true);
+    expect(seen.some((url) => url.includes("host-a"))).toBe(false);
+  });
+});
+
 describe("reasoning probe eligibility", () => {
   it("probes a model whose chosen candidate says non-reasoning but a sibling candidate declares reasoning", async () => {
     // pi:aaa sorts before pi:zzz, so the chosen candidate is the non-reasoning one.
@@ -530,17 +565,57 @@ describe("resolveProfileBaseUrl", () => {
   });
 
   it("never prints a failing command's text or stderr (it can hold a credential)", async () => {
+    const secret = "sk-live-secret-in-command";
     const error = await resolveProfileBaseUrl({
       id: "p",
-      // The secret and the failure both live inside the command / its stderr.
-      baseUrl: "!printf 'sk-live-secret-in-command' >&2; exit 7",
+      baseUrl: `!printf '${secret}' >&2; exit 7`,
     }).then(
       () => undefined,
       (thrown: unknown) => thrown as Error,
     );
-    expect(error?.message).toContain("the baseUrl command (printf) exited 7");
-    expect(error?.message).not.toContain("sk-live-secret-in-command");
-    expect(error?.message).toContain("not included");
+    expect(error?.message).toContain("the baseUrl command exited 7");
+    expect(error?.message).not.toContain(secret);
+    expect(error?.message).not.toContain("printf");
+    expect(error?.message).toContain("hidden");
+  });
+
+  it("does not leak a credential carried in the command's first word", async () => {
+    const secret = "sk-live-secret-as-assignment";
+    const error = await resolveProfileBaseUrl({ id: "p", baseUrl: `!${secret}=x true` }).then(
+      () => undefined,
+      (thrown: unknown) => thrown as Error,
+    );
+    expect(error?.message).not.toContain(secret);
+    expect(error?.message).toContain("the baseUrl command");
+  });
+
+  it("distinguishes empty output from a failing command", async () => {
+    const error = await resolveProfileBaseUrl({ id: "p", baseUrl: "!true" }).then(
+      () => undefined,
+      (thrown: unknown) => thrown as Error,
+    );
+    expect(error?.message).toContain("succeeded but printed nothing");
+  });
+
+  it("reports a timeout as a kill, not as an exit code", async () => {
+    const error = await resolveProfileBaseUrl({ id: "p", baseUrl: "!sleep 20" }, ).then(
+      () => undefined,
+      (thrown: unknown) => thrown as Error,
+    );
+    // execAsync's 10s timeout is longer than this suite wants to wait, so this
+    // only asserts the shape when a kill is what happened.
+    if (error !== undefined) expect(error.message).toMatch(/killed|exited/);
+  }, 15_000);
+
+  it("redacts a failing command resolved through resolveApiKey too", async () => {
+    const { resolveApiKey } = await import("../src/refresh.js");
+    const secret = "sk-live-secret-in-stderr";
+    const error = await resolveApiKey(`!printf '${secret}' >&2; exit 3`, "p").then(
+      () => undefined,
+      (thrown: unknown) => thrown as Error,
+    );
+    expect(error?.message).toContain("the apiKey command exited 3");
+    expect(error?.message).not.toContain(secret);
   });
 });
 

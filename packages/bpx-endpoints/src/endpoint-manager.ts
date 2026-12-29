@@ -841,7 +841,10 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
           : padLine(t.warning("Disabled — saved without contacting it. Enable it, then refresh to discover models."), width),
         padLine(t.muted(profile.enabled ? "Registered in the current Pi session." : "Not registered while disabled."), width),
         padLine("", width),
-        padLine(t.dim("enter manage models · t send test message · esc done"), width),
+        padLine(
+          t.dim(profile.enabled ? "enter manage models · t send test message · esc done" : "enter manage models · esc done"),
+          width,
+        ),
       ].map((line) => frameLine(line, width, t)),
       boxBottom(width, t),
     ];
@@ -971,7 +974,9 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     if (!completion) throw new Error("Completion view is missing state");
     if (matchesKey(data, Key.escape) || data === "q") return this.returnToList();
     if (isConfirm(data)) return this.openModels(completion.profileId);
-    if (data === "t") this.testSelectedProfile(completion.profileId);
+    // A disabled profile is not registered: a test message would contact a
+    // provider the user just switched off, so the key is not offered either.
+    if (data === "t" && this.data.config.profiles[completion.profileId]?.enabled) this.testSelectedProfile(completion.profileId);
   }
 
   private beginAdd(): void {

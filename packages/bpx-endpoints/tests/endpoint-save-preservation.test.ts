@@ -155,3 +155,33 @@ describe("provider-wide model defaults through the real save path", () => {
     expect(model.maxTokens).toBe(384_000);
   });
 });
+
+describe("saveEndpointProfile for a disabled endpoint", () => {
+  it("contacts nothing: no discovery, no catalog sync, not registered", async () => {
+    const { pi, ctx, registered } = harness!;
+    const notes: string[] = [];
+    const network: string[] = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      network.push(String(input));
+      throw new Error(`unexpected network call to ${String(input)}`);
+    }) as typeof fetch;
+    try {
+      const p = endpointProfile({ enabled: false, discovery: { mode: "endpoint", modelsPath: "/models" } });
+      // A cached profile that was registered while it was enabled.
+      registered.set("p", {});
+      await writeState(harness!.agentDir, { p }, { p: cachedModels(["m1", "m2"]) });
+      const notifyingCtx = { ui: { notify: (message: string) => notes.push(message) }, modelRegistry: (ctx as { modelRegistry: unknown }).modelRegistry };
+
+      const result = await saveEndpointProfile(pi as never, notifyingCtx as never, p, "p", undefined, new AbortController().signal);
+
+      expect(network).toEqual([]); // no models.dev sync, no discovery
+      expect(notes.some((message) => /disabled/i.test(message))).toBe(true);
+      expect(result.modelCount).toBe(2); // the existing cache is retained
+      expect(registered.has("p")).toBe(false); // a disabled profile is not registered
+      expect(await readGeneratedModels("p")).toEqual([]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
