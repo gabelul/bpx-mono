@@ -43,6 +43,14 @@ const REQUEST_LIMIT_FIELDS: RequestLimitsField[] = ["enabled", "maxBodyMiB", "wa
 const RETRY_FIELDS: RetryField[] = ["enabled", "maxRetries", "baseDelayMs"];
 const QUEUE_STRATEGIES = ["fifo", "round-robin"] as const;
 const AUTH_MODES: EndpointAuthMode[] = ["none", "environment", "literal", "command"];
+
+/** Labels for the authentication picker and the field row. "Literal" is jargon; users read it as "a key I paste". */
+const AUTH_MODE_LABELS: Record<EndpointAuthMode, string> = {
+  none: "None",
+  environment: "Environment variable",
+  literal: "API key",
+  command: "Shell command",
+};
 const MAX_FALLBACK_TARGETS = 16;
 
 interface EndpointPreset {
@@ -1191,7 +1199,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     const trimmed = rawValue.trim();
     if (!trimmed) {
       if (!this.draft.authValue) {
-        this.notice = { type: "error", message: `Authentication ${this.draft.authMode} requires a value` };
+        this.notice = { type: "error", message: `Authentication (${AUTH_MODE_LABELS[this.draft.authMode]}) requires a value` };
         return false;
       }
     } else {
@@ -2767,7 +2775,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   private formOptionRows(): string[] {
     if (this.formSubView === "preset") return ["Custom", ...ENDPOINT_PRESETS.map((preset) => preset.label)];
     if (this.formSubView === "protocol") return [...this.data.runtimeApis, "custom…"];
-    if (this.formSubView === "auth") return ["None", "Environment variable", "Literal key", "Shell command"];
+    if (this.formSubView === "auth") return AUTH_MODES.map((mode) => AUTH_MODE_LABELS[mode]);
     if (this.formSubView === "queueStrategy") return ["fifo (first in, first out)", "round-robin (fair across sessions/PIDs)"];
     return ["Fetch from endpoint", "Manual model IDs"];
   }
@@ -2879,7 +2887,7 @@ function authDisplay(draft: EndpointDraft): string {
   if (draft.authMode === "none") return "None";
   if (draft.authMode === "environment") return draft.authValue ? `Environment · $${draft.authValue.replace(/^\$+/, "")}` : "Environment · <required>";
   if (draft.authMode === "command") return draft.authValue ? "Shell command · configured" : "Shell command · <required>";
-  return draft.authValue ? "Literal key · configured" : "Literal key · <required>";
+  return draft.authValue ? "API key · configured" : "API key · <required>";
 }
 
 function parseHeaders(value: string): Record<string, string> | undefined {
@@ -3284,7 +3292,7 @@ function fieldDescription(field: FormField): string {
     id: "Stable endpoint identifier. Must be unique.",
     api: "Required. Choose the wire protocol implemented by the endpoint.",
     baseUrl: "The endpoint root, usually including /v1 when required.",
-    auth: "None is valid for local and trusted network endpoints.",
+    auth: "How the key is supplied: API key pastes it here, Environment variable reads $NAME, Shell command runs a command. None is valid for local and trusted network endpoints.",
     discovery: "Fetch /models or enter exact model IDs manually.",
     discovered: "After a connection test, preview discovered model IDs and apply an include-only selection.",
     modelsPath: "Path appended to Base URL during discovery.",

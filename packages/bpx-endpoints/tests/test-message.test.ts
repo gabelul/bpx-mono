@@ -148,7 +148,7 @@ describe("confirmAndTestProfileModel", () => {
         }) as unknown as StreamFn,
     });
     expect(result.status).toBe("failed");
-    expect(notify).toHaveBeenCalledWith(expect.stringContaining("apiKey source"), "error");
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("no API key set"), "error");
   });
 
   it("passes signal and maxTokens through to the stream", async () => {

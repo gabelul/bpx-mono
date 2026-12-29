@@ -220,7 +220,7 @@ async function responseBodySnippet(response: Response): Promise<string | undefin
 export function endpointDiscoveryHttpError(profileId: string, status: number, url: string, apiKey?: string, body?: string): Error {
   const detail = body ? ` Server said: ${body}` : "";
   if (status === 401 || status === 403) {
-    return new Error(`Endpoint model discovery failed for ${profileId}: HTTP ${status} at ${url}.${detail} Check the apiKey source (${apiKeySourceDescription(apiKey)}).`);
+    return new Error(`Endpoint model discovery failed for ${profileId}: HTTP ${status} at ${url}.${detail} ${apiKeyHint(apiKey)}`);
   }
   if (status === 404) {
     const v1Hint = /\/v\d+(?:\/|$)/.test(url) ? "" : " Many OpenAI-compatible endpoints need a /v1 segment in baseUrl.";
@@ -254,21 +254,24 @@ function describeFetchCause(error: unknown): string | undefined {
 }
 
 /**
- * Say where the key comes from without ever printing it.
+ * Tell the user where the key came from and what to check, without ever
+ * printing it.
  *
  * "$NAME"/"${NAME}" is a reference, so the name is safe to show — it names no
  * secret. A value that starts with "$" but is NOT a valid variable name is a
- * literal key the runtime will misread as a variable reference, and it must not
- * be echoed: the dialog text gets copied into issues and chats.
+ * key the runtime misreads as a variable reference, and it must not be echoed:
+ * this text reaches dialogs, logs and pasted issues.
  */
-export function apiKeySourceDescription(apiKey?: string): string {
-  if (apiKey === undefined) return "none";
-  if (/^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(apiKey)) return apiKey;
-  if (apiKey.startsWith("!")) return "!command";
-  if (apiKey.startsWith("$")) {
-    return "'literal key' — note it starts with $, which reads as an environment-variable reference; set it as $NAME or remove the leading $";
+export function apiKeyHint(apiKey?: string): string {
+  if (apiKey === undefined) return "This endpoint has no API key set — set one unless the endpoint is local.";
+  if (/^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(apiKey)) {
+    return `The key comes from ${apiKey} — check that the variable holds the provider's current key.`;
   }
-  return "'literal key'";
+  if (apiKey.startsWith("!")) return "The key comes from a shell command — check that it prints the provider's current key.";
+  if (apiKey.startsWith("$")) {
+    return `The key starts with $, so it is read as an environment-variable reference, but "${maskSecret(apiKey.slice(1))}" is not a variable name. Set it as $NAME or remove the leading $.`;
+  }
+  return "Check the API key for this endpoint — the provider rejected the one it was sent.";
 }
 
 const PROBE_REASONING_TIMEOUT_MS = 30_000;

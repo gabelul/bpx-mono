@@ -1,5 +1,5 @@
 import type { Api, AssistantMessageEvent, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
-import { apiKeySourceDescription, resolveApiKey, resolveProfileBaseUrl } from "./refresh.js";
+import { apiKeyHint, resolveApiKey, resolveProfileBaseUrl } from "./refresh.js";
 import { runWithQueuedFetch } from "./queue-fetch-scope.js";
 import { extractSupportedEfforts } from "./reasoning.js";
 import { KNOWN_APIS, type CachedProfile, type KnownApi, type EndpointProfile, type TestMessageResult } from "./types.js";
@@ -139,7 +139,7 @@ function classifyTestMessageError(profile: EndpointProfile, error: unknown): str
 /** Map raw provider/network error text to an actionable next step. Exported for reuse and tests. */
 export function classifyEndpointErrorHint(detail: string, baseUrl: string, apiKey?: string): string {
   if (/\b(?:401|403)\b|unauthorized|forbidden|invalid[ _-]?api[ _-]?key/i.test(detail)) {
-    return `Check the apiKey source (${apiKeySourceDescription(apiKey)}).`;
+    return apiKeyHint(apiKey);
   }
   if (/\b404\b|not found/i.test(detail)) {
     const v1Hint = /\/v\d+(?:\/|$)/.test(baseUrl) ? "" : ` The baseUrl ${baseUrl} has no version segment — many OpenAI-compatible endpoints need a trailing /v1.`;

@@ -278,7 +278,7 @@ describe("Endpoint Manager secret auth editing", () => {
     selectField(m.overlay, "Authentication");
     m.overlay.handleInput("\r");
     expect(m.render()).toContain("Select authentication");
-    m.overlay.handleInput("\r"); // Literal key same mode.
+    m.overlay.handleInput("\r"); // API key same mode.
     let view = m.render();
     expect(view).toContain("blank keeps stored key");
     expect(view).not.toContain("sk-old-secret");
@@ -286,7 +286,7 @@ describe("Endpoint Manager secret auth editing", () => {
     expect(m.render()).not.toContain("sk-new-secret");
     m.overlay.handleInput("\r");
     view = m.render();
-    expect(view).toContain("Literal key · configured");
+    expect(view).toContain("API key · configured");
     expect(view).not.toContain("sk-new-secret");
 
     // Reopen same mode and submit blank: keeps new secret.

@@ -169,7 +169,7 @@ describe("discoverEndpointModels", () => {
     expect(error?.message).toContain("HTTP 401");
     expect(error?.message).toContain("http://localhost:1234/v1/models");
     expect(error?.message).toContain("invalid api key");
-    expect(error?.message).toContain("literal key");
+    expect(error?.message).toContain("Check the API key");
   });
 
   it("never echoes the key back when the endpoint repeats it in the error body", async () => {
@@ -530,20 +530,22 @@ describe("resolveProfileBaseUrl", () => {
   });
 });
 
-describe("apiKeySourceDescription", () => {
-  it("shows a variable name but never a literal key", async () => {
-    const { apiKeySourceDescription } = await import("../src/refresh.js");
-    expect(apiKeySourceDescription("$NEONODE_KEY")).toBe("$NEONODE_KEY");
-    expect(apiKeySourceDescription("${NEONODE_KEY}")).toBe("${NEONODE_KEY}");
-    expect(apiKeySourceDescription("!op read op://vault/neonode")).toBe("!command");
-    expect(apiKeySourceDescription("sk-live-abcdef123456")).toBe("'literal key'");
-    expect(apiKeySourceDescription(undefined)).toBe("none");
+describe("apiKeyHint", () => {
+  it("names the source and never prints a literal key", async () => {
+    const { apiKeyHint } = await import("../src/refresh.js");
+    expect(apiKeyHint("$NEONODE_KEY")).toContain("$NEONODE_KEY");
+    expect(apiKeyHint("${NEONODE_KEY}")).toContain("${NEONODE_KEY}");
+    expect(apiKeyHint("!op read op://vault/neonode")).toContain("shell command");
+    expect(apiKeyHint("sk-live-abcdef123456")).toContain("Check the API key");
+    expect(apiKeyHint("sk-live-abcdef123456")).not.toContain("abcdef123456");
+    expect(apiKeyHint(undefined)).toContain("no API key set");
   });
 
-  it("warns instead of echoing a literal key that starts with $", async () => {
-    const { apiKeySourceDescription } = await import("../src/refresh.js");
-    const description = apiKeySourceDescription("$sk-live-abcdef123456");
-    expect(description).not.toContain("abcdef123456");
-    expect(description).toContain("environment-variable reference");
+  it("explains a key that starts with $ without echoing it", async () => {
+    const { apiKeyHint } = await import("../src/refresh.js");
+    const hint = apiKeyHint("$sk-live-abcdef123456");
+    expect(hint).toContain("is not a variable name");
+    expect(hint).toContain("remove the leading $");
+    expect(hint).not.toContain("abcdef123456");
   });
 });

@@ -2,14 +2,16 @@ import { describe, expect, it } from "vitest";
 import { classifyEndpointErrorHint } from "../src/test-message.js";
 
 describe("classifyEndpointErrorHint", () => {
-  it("maps auth failures to an apiKey source hint", () => {
-    const hint = classifyEndpointErrorHint("Request failed with 401 Unauthorized", "https://api.example.com/v1");
-    expect(hint).toMatch(/Check the apiKey source/);
+  it("maps auth failures to an API key hint", () => {
+    const hint = classifyEndpointErrorHint("Request failed with 401 Unauthorized", "https://api.example.com/v1", "sk-live-abc123456789");
+    expect(hint).toMatch(/Check the API key/);
+    expect(hint).not.toContain("sk-live-abc123456789");
   });
 
   it("maps 403 and invalid-key wording to the same hint", () => {
-    expect(classifyEndpointErrorHint("403 forbidden", "https://x.test")).toMatch(/apiKey source/);
-    expect(classifyEndpointErrorHint("invalid_api_key", "https://x.test")).toMatch(/apiKey source/);
+    const key = "sk-live-abc123456789";
+    expect(classifyEndpointErrorHint("403 forbidden", "https://x.test", key)).toMatch(/Check the API key/);
+    expect(classifyEndpointErrorHint("invalid_api_key", "https://x.test", key)).toMatch(/Check the API key/);
   });
 
   it("suggests a trailing /v1 only when baseUrl has no version segment", () => {
