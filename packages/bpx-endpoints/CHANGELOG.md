@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.2](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.1...bpx-endpoints-v0.10.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **endpoints:** show the full discovery error in the dialog ([1824643](https://github.com/gabelul/bpx-mono/commit/1824643c26bd73936af486a7e5575f50acab2e59))
+
 ## [0.10.1](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.0...bpx-endpoints-v0.10.1) (2026-12-29)
 
 
