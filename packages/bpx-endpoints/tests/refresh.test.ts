@@ -508,3 +508,21 @@ describe("resolveProfileBaseUrl", () => {
     expect(url).toBe("http://from-command:9000");
   });
 });
+
+describe("apiKeySourceDescription", () => {
+  it("shows a variable name but never a literal key", async () => {
+    const { apiKeySourceDescription } = await import("../src/refresh.js");
+    expect(apiKeySourceDescription("$NEONODE_KEY")).toBe("$NEONODE_KEY");
+    expect(apiKeySourceDescription("${NEONODE_KEY}")).toBe("${NEONODE_KEY}");
+    expect(apiKeySourceDescription("!op read op://vault/neonode")).toBe("!command");
+    expect(apiKeySourceDescription("sk-live-abcdef123456")).toBe("'literal key'");
+    expect(apiKeySourceDescription(undefined)).toBe("none");
+  });
+
+  it("warns instead of echoing a literal key that starts with $", async () => {
+    const { apiKeySourceDescription } = await import("../src/refresh.js");
+    const description = apiKeySourceDescription("$sk-live-abcdef123456");
+    expect(description).not.toContain("abcdef123456");
+    expect(description).toContain("environment-variable reference");
+  });
+});

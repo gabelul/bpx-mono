@@ -239,10 +239,21 @@ function describeFetchCause(error: unknown): string | undefined {
   return undefined;
 }
 
+/**
+ * Say where the key comes from without ever printing it.
+ *
+ * "$NAME"/"${NAME}" is a reference, so the name is safe to show — it names no
+ * secret. A value that starts with "$" but is NOT a valid variable name is a
+ * literal key the runtime will misread as a variable reference, and it must not
+ * be echoed: the dialog text gets copied into issues and chats.
+ */
 export function apiKeySourceDescription(apiKey?: string): string {
   if (apiKey === undefined) return "none";
-  if (apiKey.startsWith("$")) return apiKey;
+  if (/^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(apiKey)) return apiKey;
   if (apiKey.startsWith("!")) return "!command";
+  if (apiKey.startsWith("$")) {
+    return "'literal key' — note it starts with $, which reads as an environment-variable reference; set it as $NAME or remove the leading $";
+  }
   return "'literal key'";
 }
 
