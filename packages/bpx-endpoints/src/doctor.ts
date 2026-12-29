@@ -41,6 +41,16 @@ export function buildDoctorReport(input: {
       }
       const cachedProfile = input.cache?.value?.profiles[profile.id];
       const hasAuthHeader = Object.keys(profile.headers ?? {}).some((key) => key.toLowerCase() === "authorization");
+      // "$NAME" is a variable reference; a $-prefixed value that is not a valid
+      // name is a pasted key that can never resolve, and it fails every request.
+      if (profile.apiKey !== undefined && profile.apiKey.startsWith("$") && !/^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(profile.apiKey)) {
+        pushIssue(issues, {
+          level: "error",
+          code: "api_key_not_a_reference",
+          profileId: profile.id,
+          message: `Profile ${profile.id} apiKey starts with $ but the rest is not a variable name, so it is read as $NAME and can never resolve. Edit the profile and set Authentication to API key, or point it at a real environment variable.`,
+        });
+      }
       if (profile.apiKey && hasAuthHeader) {
         pushIssue(issues, {
           level: "warning",

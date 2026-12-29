@@ -457,3 +457,57 @@ describe("connection test errors are shown in full", () => {
     expect(lines.join("\n")).toContain("Manual model IDs");
   });
 });
+
+describe("pasted keys cannot be saved as a variable reference", () => {
+  /** Open the auth picker on a given mode, whatever the current mode is. */
+  const chooseAuthMode = (overlay: EndpointManagerSessionOverlay, label: string): void => {
+    selectField(overlay, "Authentication");
+    overlay.handleInput("\r"); // open the auth picker
+    const onLabel = () => overlay.render(110).join("\n").split("\n").some((line) => line.includes(`→ ${label}`));
+    // The picker opens on the current mode, so walk up first, then down.
+    for (let i = 0; i < 4 && !onLabel(); i += 1) overlay.handleInput("k");
+    for (let i = 0; i < 4 && !onLabel(); i += 1) overlay.handleInput("j");
+    overlay.handleInput("\r"); // choose: begins editing the value
+  };
+
+  it("refuses a key typed into Environment variable mode and names the fix", async () => {
+    let saved: EndpointProfile | undefined;
+    const m = createManager({ profile: baseProfile(), onSave: (p) => { saved = p; } });
+    m.overlay.handleInput("e");
+    chooseAuthMode(m.overlay, "Environment variable");
+    m.overlay.handleInput("sk-res-pasted-by-mistake");
+    m.overlay.handleInput("\r");
+    expect(m.render()).toContain("not a variable name · use API key");
+    m.overlay.handleInput("\x13"); // save
+    await settle();
+    expect(saved).toBeUndefined();
+    expect(m.render()).toContain("Switch Authentication to API key");
+  });
+
+  it("carries a key pasted into Environment mode over to API key instead of dropping it", async () => {
+    let saved: EndpointProfile | undefined;
+    const m = createManager({ profile: baseProfile({ apiKey: "$sk-res-pasted-by-mistake" }), onSave: (p) => { saved = p; } });
+    m.overlay.handleInput("e");
+    expect(m.render()).toContain("not a variable name · use API key");
+    chooseAuthMode(m.overlay, "API key");
+    // The key came along: the field offers to keep it, and saving writes it as a plain key.
+    expect(m.render()).toContain("blank keeps stored key");
+    m.overlay.handleInput("\r");
+    m.overlay.handleInput("\x13");
+    await settle();
+    expect(saved?.apiKey).toBe("sk-res-pasted-by-mistake");
+  });
+
+  it("accepts a real variable name in the same mode", async () => {
+    let saved: EndpointProfile | undefined;
+    const m = createManager({ profile: baseProfile(), onSave: (p) => { saved = p; } });
+    m.overlay.handleInput("e");
+    chooseAuthMode(m.overlay, "Environment variable");
+    m.overlay.handleInput("NEONODE_API_KEY");
+    m.overlay.handleInput("\r");
+    expect(m.render()).toContain("Environment · $NEONODE_API_KEY");
+    m.overlay.handleInput("\x13");
+    await settle();
+    expect(saved?.apiKey).toBe("$NEONODE_API_KEY");
+  });
+});

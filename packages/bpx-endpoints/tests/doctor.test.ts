@@ -59,3 +59,20 @@ describe("buildDoctorReport auth conflict", () => {
     expect(headerOnly.issues.some((item) => item.code === "auth_conflict")).toBe(false);
   });
 });
+
+describe("buildDoctorReport apiKey as a broken reference", () => {
+  it("flags a $-prefixed value that is not a variable name", () => {
+    const report = reportFor({ apiKey: "$sk-res-abc123" });
+    const issue = report.issues.find((item) => item.code === "api_key_not_a_reference");
+    expect(issue?.level).toBe("error");
+    expect(issue?.message).toContain("Authentication to API key");
+    // The key itself must never appear in the report.
+    expect(issue?.message).not.toContain("abc123");
+  });
+
+  it("stays quiet for a real variable reference or a plain key", () => {
+    expect(reportFor({ apiKey: "$NEONODE_API_KEY" }).issues.some((item) => item.code === "api_key_not_a_reference")).toBe(false);
+    expect(reportFor({ apiKey: "${NEONODE_API_KEY}" }).issues.some((item) => item.code === "api_key_not_a_reference")).toBe(false);
+    expect(reportFor({ apiKey: "sk-test-123456" }).issues.some((item) => item.code === "api_key_not_a_reference")).toBe(false);
+  });
+});

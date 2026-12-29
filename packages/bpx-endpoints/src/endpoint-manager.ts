@@ -1083,7 +1083,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
       }
       this.authEditBackup = { mode: previousMode, value: previousValue };
       this.draft.authMode = mode;
-      if (mode !== previousMode) this.draft.authValue = "";
+      if (mode !== previousMode) this.draft.authValue = carryAuthValue(mode, previousMode, previousValue);
       this.formSubView = "fields";
       this.beginAuthEdit();
       return;
@@ -2877,15 +2877,38 @@ function describeAuth(apiKey?: string): { mode: EndpointAuthMode; value: string 
 function authValue(mode: EndpointAuthMode, value: string): string | undefined {
   const trimmed = value.trim();
   if (mode === "none") return undefined;
-  if (!trimmed) throw new Error(`Authentication ${mode} requires a value`);
-  if (mode === "environment") return `$${trimmed.replace(/^\$+/, "")}`;
+  if (!trimmed) throw new Error(`Authentication (${AUTH_MODE_LABELS[mode]}) requires a value`);
+  if (mode === "environment") {
+    const varName = trimmed.replace(/^\$+/, "");
+    // A pasted key saved as $NAME becomes a variable reference that can never
+    // resolve — the most common way this field goes wrong.
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(varName)) {
+      throw new Error(
+        "Authentication (Environment variable) needs a variable name such as OPENAI_API_KEY, but this looks like the key itself. Switch Authentication to API key to paste the key.",
+      );
+    }
+    return `$${varName}`;
+  }
   if (mode === "command") return `!${trimmed.replace(/^!+/, "")}`;
   return trimmed;
 }
 
+/** A pasted key saved in the wrong mode is a key, not a variable: move it to API key instead of dropping it. */
+function carryAuthValue(mode: EndpointAuthMode, previousMode: EndpointAuthMode, previousValue: string): string {
+  const value = previousValue.trim();
+  if (!value) return "";
+  const looksLikeKeyInEnvMode = previousMode === "environment" && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(value.replace(/^\$+/, ""));
+  return mode === "literal" && looksLikeKeyInEnvMode ? value.replace(/^\$+/, "") : "";
+}
+
 function authDisplay(draft: EndpointDraft): string {
   if (draft.authMode === "none") return "None";
-  if (draft.authMode === "environment") return draft.authValue ? `Environment · $${draft.authValue.replace(/^\$+/, "")}` : "Environment · <required>";
+  if (draft.authMode === "environment") {
+    const varName = draft.authValue.replace(/^\$+/, "");
+    if (!varName) return "Environment · <required>";
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(varName)) return "⚠ Environment · not a variable name · use API key";
+    return `Environment · $${varName}`;
+  }
   if (draft.authMode === "command") return draft.authValue ? "Shell command · configured" : "Shell command · <required>";
   return draft.authValue ? "API key · configured" : "API key · <required>";
 }
