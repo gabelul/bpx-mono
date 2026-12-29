@@ -1,5 +1,52 @@
 # Changelog
 
+## [0.11.0](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.9...bpx-endpoints-v0.11.0) (2026-12-29)
+
+
+### Features
+
+* **bpx-endpoints:** reasoning evidence per model, error mining, responses coverage, true off ([152dec4](https://github.com/gabelul/bpx-mono/commit/152dec4d756d07822e083911ed1b5df19ba1adf0))
+* **bpx-endpoints:** reasoning-effort probe + safe thinking maps ([e820ba6](https://github.com/gabelul/bpx-mono/commit/e820ba62bde340d7044c9a1681f963f1979b792b))
+* **bpx-endpoints:** solid-card overlays, $ENV baseUrl references ([2913933](https://github.com/gabelul/bpx-mono/commit/2913933cf24e3c0aa6ecad69a8dbcb346505cac9))
+* **endpoints:** /endpoints on|off command and manager list toggle ([95e5145](https://github.com/gabelul/bpx-mono/commit/95e51452d4e580848b3f370e66fe44af89e9f373))
+* **endpoints:** add cross-process queue, fallback and coordinator ([ea55d51](https://github.com/gabelul/bpx-mono/commit/ea55d51ee63168f1a48242cde1e41e852f00d9ce))
+* **endpoints:** add request-limits TUI editor and cancellation tests ([a11b174](https://github.com/gabelul/bpx-mono/commit/a11b17450aa4d2dfc421aa78f2805ba1e0c3cf64))
+* **endpoints:** add retry editor to endpoint form ([a171da5](https://github.com/gabelul/bpx-mono/commit/a171da530cc981c390e3c05c122f500224b8c2b5))
+* **endpoints:** edit fallback and coordinator in UI ([c348869](https://github.com/gabelul/bpx-mono/commit/c34886934c66b77219577310d79b2f4c3f8777f7))
+* **endpoints:** enforce request limits and proactive compaction ([5d2c7bd](https://github.com/gabelul/bpx-mono/commit/5d2c7bdfecea6307983e1cc318d67239c38db86c))
+* **endpoints:** expand endpoint and model editor UI ([6e048c2](https://github.com/gabelul/bpx-mono/commit/6e048c243edc60382654e4c42a107aa9324945a5))
+* **endpoints:** honor reported limits and provider defaults ([5315bcc](https://github.com/gabelul/bpx-mono/commit/5315bcc79b41116dbc9375df26776c67ae4e48e0))
+* **endpoints:** pick fallback targets from registered providers ([27400b5](https://github.com/gabelul/bpx-mono/commit/27400b525faf5d335a8d05de66fca1d45f81685c))
+* **endpoints:** retry transient provider failures automatically ([62a23d0](https://github.com/gabelul/bpx-mono/commit/62a23d031d88a346886ea2042d4673d2ad5fc321))
+* **endpoints:** support wildcard model overrides ([e72082a](https://github.com/gabelul/bpx-mono/commit/e72082a216ae9d45a5ab8383177bd92ea124bd28))
+
+
+### Bug Fixes
+
+* **bpx-endpoints:** close third-review gaps in reasoning evidence and gates ([96c4c2c](https://github.com/gabelul/bpx-mono/commit/96c4c2cb9b27a18f80c9e4166b0091d4d7f36cc1))
+* **bpx-endpoints:** treat an empty manual reasoningEfforts list as unset ([00e81a1](https://github.com/gabelul/bpx-mono/commit/00e81a1363d7347883eefdd439ccfcbd089a69d0))
+* **endpoints:** add cancel grace before requeue ([42d7033](https://github.com/gabelul/bpx-mono/commit/42d703370ed3920afbd5f5b881c13912ef9a2147))
+* **endpoints:** ask delete/clone/test questions inside the panel ([56fab07](https://github.com/gabelul/bpx-mono/commit/56fab07c97048acd44e41b462139fb12aa9ba452))
+* **endpoints:** call the pasted key an API key, not a "literal" ([63b877b](https://github.com/gabelul/bpx-mono/commit/63b877b69d8263c44f22aeeb3400bac66ae58e06))
+* **endpoints:** capture daemon startup logs without inherited stdio ([88f0f52](https://github.com/gabelul/bpx-mono/commit/88f0f525c7f802af8c6d1beca9f87596a398eb7c))
+* **endpoints:** correct Windows named-pipe path escaping ([a1759fe](https://github.com/gabelul/bpx-mono/commit/a1759fee068e2bbc556188989c92e3c79d6568e7))
+* **endpoints:** explain a $-prefixed literal key without echoing it ([2257fd0](https://github.com/gabelul/bpx-mono/commit/2257fd0eba5463d2234f5af3d7372b3fcc59115d))
+* **endpoints:** finish Windows test compatibility ([134d840](https://github.com/gabelul/bpx-mono/commit/134d84078706155cc721b378b343e2a776ecc8ec))
+* **endpoints:** harden request-limit compaction and fallback scoping ([bb1b067](https://github.com/gabelul/bpx-mono/commit/bb1b067a4294236f76a9b9877e5079298f1d37d0))
+* **endpoints:** make bundle builds cross-platform and executable ([9ecbb25](https://github.com/gabelul/bpx-mono/commit/9ecbb2599fd01abdf43853301d87be9307e7d837))
+* **endpoints:** never echo the apiKey in discovery errors ([201ab9e](https://github.com/gabelul/bpx-mono/commit/201ab9ee6d69c48a9aa42ef41a6b94c95cb87c76))
+* **endpoints:** probe ambiguous reasoning metadata ([2064a5e](https://github.com/gabelul/bpx-mono/commit/2064a5e4eb64937b9b25ed01b192055cd7c7f1b9))
+* **endpoints:** retry provider concurrency-busy errors ([fa69c30](https://github.com/gabelul/bpx-mono/commit/fa69c30869ce58b36e271cd3db82618bf4c37d48))
+* **endpoints:** retry queued upstream connection failures ([9fc95f3](https://github.com/gabelul/bpx-mono/commit/9fc95f361866c334b956cdff2c34dc5d454ef7dd))
+* **endpoints:** show refresh outcome in the panel; deflake queue test 6 ([400d3e8](https://github.com/gabelul/bpx-mono/commit/400d3e8ea070b3270692162bb86273c9e96ecc6d))
+* **endpoints:** show the full discovery error in the dialog ([1824643](https://github.com/gabelul/bpx-mono/commit/1824643c26bd73936af486a7e5575f50acab2e59))
+* **endpoints:** stop saving a pasted key as $NAME ([cdcccfb](https://github.com/gabelul/bpx-mono/commit/cdcccfbe582753440e4e601c102c29e3e6f1c5a1))
+* **endpoints:** tighten busy errors and retry status UI ([7ce5e27](https://github.com/gabelul/bpx-mono/commit/7ce5e2782ee4146a14cae824fdb5f987f8c258fc))
+* **endpoints:** use endpoint model metadata ([88bd85f](https://github.com/gabelul/bpx-mono/commit/88bd85f2fa6c378e6cbdb54ed5dba03433d1740a))
+* hide the whole command, and keep cached URLs on their own host ([5e67ec6](https://github.com/gabelul/bpx-mono/commit/5e67ec65268e44e5c9b2c72ccd49042a8e1d4d0f))
+* keep failing commands and disabled saves off the wire ([cd1b5c2](https://github.com/gabelul/bpx-mono/commit/cd1b5c264ea6b8604560fc677ce5b42dc9ca0f8e))
+* make live evidence the weakest voice on reasoning ([016fe6c](https://github.com/gabelul/bpx-mono/commit/016fe6cd8af6eead45eee525b5cdf662efb1ee20))
+
 ## [0.10.9](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.8...bpx-endpoints-v0.10.9) (2026-12-29)
 
 
