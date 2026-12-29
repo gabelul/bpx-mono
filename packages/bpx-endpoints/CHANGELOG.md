@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.9](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.8...bpx-endpoints-v0.10.9) (2026-12-29)
+
+
+### Bug Fixes
+
+* address advisor review on reasoning promotion, refresh truth, prompts ([192070a](https://github.com/gabelul/bpx-mono/commit/192070a750998ddcea806296052a315302421b43))
+
 ## [0.10.8](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.7...bpx-endpoints-v0.10.8) (2026-12-29)
 
 
