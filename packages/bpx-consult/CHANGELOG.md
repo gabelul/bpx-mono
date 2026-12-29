@@ -5,6 +5,14 @@ All notable changes to @booplex/bpx-consult are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2](https://github.com/gabelul/bpx-mono/compare/v1.0.1...v1.0.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* hide the whole command, and keep cached URLs on their own host ([5e67ec6](https://github.com/gabelul/bpx-mono/commit/5e67ec65268e44e5c9b2c72ccd49042a8e1d4d0f))
+* keep failing commands and disabled saves off the wire ([cd1b5c2](https://github.com/gabelul/bpx-mono/commit/cd1b5c264ea6b8604560fc677ce5b42dc9ca0f8e))
+
 ## [1.0.1](https://github.com/gabelul/bpx-mono/compare/v1.0.0...v1.0.1) (2026-12-29)
 
 

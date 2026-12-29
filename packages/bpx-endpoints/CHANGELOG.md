@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.10.10](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.9...bpx-endpoints-v0.10.10) (2026-12-29)
+
+
+### Bug Fixes
+
+* hide the whole command, and keep cached URLs on their own host ([5e67ec6](https://github.com/gabelul/bpx-mono/commit/5e67ec65268e44e5c9b2c72ccd49042a8e1d4d0f))
+* keep failing commands and disabled saves off the wire ([cd1b5c2](https://github.com/gabelul/bpx-mono/commit/cd1b5c264ea6b8604560fc677ce5b42dc9ca0f8e))
+
 ## [0.10.9](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.8...bpx-endpoints-v0.10.9) (2026-12-29)
 
 
