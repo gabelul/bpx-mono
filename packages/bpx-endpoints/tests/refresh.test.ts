@@ -500,7 +500,7 @@ describe("resolveProfileBaseUrl", () => {
 
   it("explains a $-prefixed literal apiKey without printing the secret", async () => {
     const { resolveApiKey } = await import("../src/refresh.js");
-    const secret = "sk-res-5e8b0608e6972b307c8b3954fc71e9a57740ec1ded3d859ffbd327bb924d8272";
+    const secret = "sk-res-FAKE-0000-1111-2222-3333-4444-5555-6666-7777";
     const error = await resolveApiKey(`$${secret}`, "p").then(
       () => undefined,
       (thrown: unknown) => thrown as Error,
@@ -512,11 +512,11 @@ describe("resolveProfileBaseUrl", () => {
 
   it("never prints the secret from a mid-URL $ token either", async () => {
     delete process.env["sk"];
-    const error = await resolveProfileBaseUrl({ id: "p", baseUrl: "http://$sk-res-5e8b0608/v1" }).then(
+    const error = await resolveProfileBaseUrl({ id: "p", baseUrl: "http://$sk-res-FAKE-prefix/v1" }).then(
       () => undefined,
       (thrown: unknown) => thrown as Error,
     );
-    expect(error?.message).not.toContain("5e8b0608");
+    expect(error?.message).not.toContain("FAKE-prefix");
   });
 
   it("throws a profile-scoped error when the referenced variable is unset", async () => {
