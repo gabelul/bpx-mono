@@ -836,8 +836,10 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
         padLine(profile.name, width),
         padLine(t.muted(profile.id), width),
         padLine("", width),
-        padLine(t.success(`${completion.modelCount} model${completion.modelCount === 1 ? "" : "s"} available`), width),
-        padLine(t.muted("Registered in the current Pi session."), width),
+        profile.enabled
+          ? padLine(t.success(`${completion.modelCount} model${completion.modelCount === 1 ? "" : "s"} available`), width)
+          : padLine(t.warning("Disabled — saved without contacting it. Enable it, then refresh to discover models."), width),
+        padLine(t.muted(profile.enabled ? "Registered in the current Pi session." : "Not registered while disabled."), width),
         padLine("", width),
         padLine(t.dim("enter manage models · t send test message · esc done"), width),
       ].map((line) => frameLine(line, width, t)),

@@ -528,6 +528,20 @@ describe("resolveProfileBaseUrl", () => {
     const url = await resolveProfileBaseUrl({ id: "p", baseUrl: "!echo http://from-command:9000" });
     expect(url).toBe("http://from-command:9000");
   });
+
+  it("never prints a failing command's text or stderr (it can hold a credential)", async () => {
+    const error = await resolveProfileBaseUrl({
+      id: "p",
+      // The secret and the failure both live inside the command / its stderr.
+      baseUrl: "!printf 'sk-live-secret-in-command' >&2; exit 7",
+    }).then(
+      () => undefined,
+      (thrown: unknown) => thrown as Error,
+    );
+    expect(error?.message).toContain("the baseUrl command (printf) exited 7");
+    expect(error?.message).not.toContain("sk-live-secret-in-command");
+    expect(error?.message).toContain("not included");
+  });
 });
 
 describe("apiKeyHint", () => {

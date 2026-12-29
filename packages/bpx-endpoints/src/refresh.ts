@@ -73,14 +73,25 @@ async function resolveValueReference(value: string, profileId: string, field: st
   }
   if (value.startsWith("!")) {
     const command = value.slice(1).trim();
+    // A command reference is the one shape that can carry a secret inside its
+    // own text (`!echo sk-live-...`), and its stderr can echo one too. Errors
+    // name the program and the exit code only: enough to go and run it, nothing
+    // to paste into an issue.
+    const program = command.split(/\s+/)[0] ?? "command";
     try {
       const { stdout } = await execAsync(command, { encoding: "utf8", timeout: 10_000 });
       const result = stdout.trim();
-      if (!result) throw new Error(`Profile ${profileId}: command ${command} returned empty output`);
+      if (!result) throw new Error(`Profile ${profileId}: the ${field} command (${program}) returned empty output`);
       return result;
     } catch (error) {
       if (error instanceof Error && error.message.startsWith("Profile ")) throw error;
-      throw new Error(`Profile ${profileId}: command ${command} failed: ${error instanceof Error ? error.message : String(error)}`);
+      const failed = error as { code?: number | string; killed?: boolean; signal?: string };
+      const reason = failed.killed || failed.signal
+        ? `was killed (${failed.signal ?? "timeout"})`
+        : `exited ${failed.code ?? "with an error"}`;
+      throw new Error(
+        `Profile ${profileId}: the ${field} command (${program}) ${reason}. Run it yourself to see why; its output is not included in case it contains a credential.`,
+      );
     }
   }
   return value;

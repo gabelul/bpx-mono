@@ -6,6 +6,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { callCliAdvisor } from "../src/cli-backend.js";
 
+import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -99,6 +100,38 @@ describe("CLI backend — engineered branches", () => {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	}, 10_000);
+
+	it("control: the descendant fixture needs a group SIGKILL, not just SIGTERM", async () => {
+		// Proves what the two tests above measure: terminating only the parent
+		// leaves the TERM-ignoring descendant alive, so their pass results really
+		// depend on the library's process-group escalation.
+		const dir = mkdtempSync(join(tmpdir(), "bpx-cli-tree-control-"));
+		const binary = join(dir, "parent");
+		const pidFile = join(dir, "pids");
+		let descendant: number | undefined;
+		let parent: number | undefined;
+		try {
+			writeFileSync(binary, `#!/bin/sh\nready="$1.ready"\nsh -c 'trap "" TERM; : > "$1"; while :; do sleep 1; done' sh "$ready" &\nchild=$!\nwhile [ ! -f "$ready" ]; do sleep 0.01; done\ntrap 'exit 0' TERM\nprintf '{"parent":%d,"child":%d}' "$$" "$child" > "$1"\nwhile :; do sleep 1; done\n`);
+			chmodSync(binary, 0o755);
+			const child = spawn(binary, [pidFile, "inherit"], { stdio: "ignore" });
+			await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 20_000, interval: 25 });
+			const pids = JSON.parse(readFileSync(pidFile, "utf8")) as { parent: number; child: number };
+			parent = pids.parent;
+			descendant = pids.child;
+			process.kill(parent, "SIGTERM"); // parent only, exactly what a naive cleanup does
+			await vi.waitFor(() => expect(() => process.kill(parent!, 0)).toThrow(), { timeout: 5_000, interval: 25 });
+			await new Promise((resolve) => setTimeout(resolve, 150));
+			expect(() => process.kill(descendant!, 0)).not.toThrow(); // still alive
+		} finally {
+			if (descendant !== undefined && descendant > 1) {
+				try { process.kill(descendant, "SIGKILL"); } catch { /* already gone */ }
+			}
+			if (parent !== undefined && parent > 1) {
+				try { process.kill(parent, "SIGKILL"); } catch { /* already gone */ }
+			}
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}, 30_000);
 
 	it("rejects serialized prompts that exceed a tiny CLI window before spawning", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "bpx-cli-window-"));

@@ -1137,20 +1137,28 @@ export async function saveEndpointProfile(
   }
   const previousCache = (await loadCache(paths)).value ?? { version: 1, profiles: {} };
   const nextCache: DiscoveryCache = { version: 1, profiles: { ...previousCache.profiles } };
-  const saveIdleTimeoutMs = config.settings?.schedulerIdleTimeoutMs ?? DEFAULT_SCHEDULER_IDLE_MS;
-  const saveProbe = await resolveInferenceProbeFetcher(profile, saveIdleTimeoutMs, signal);
-  if (saveProbe.error) {
-    ctx.ui.notify(`Reasoning probe skipped for ${profile.id}: queue scheduler unavailable (${saveProbe.error}).`, "warning");
+  if (!profile.enabled) {
+    // A disabled endpoint is saved without being contacted: keeping its existing
+    // cache is enough for the generated config (which skips it anyway), and
+    // enables the profile from that cache later. Refresh is the explicit way to
+    // talk to an endpoint that is off.
+    ctx.ui.notify(`Saved ${profile.id} without contacting it — the profile is disabled. Enable it, then refresh to discover models.`, "info");
+  } else {
+    const saveIdleTimeoutMs = config.settings?.schedulerIdleTimeoutMs ?? DEFAULT_SCHEDULER_IDLE_MS;
+    const saveProbe = await resolveInferenceProbeFetcher(profile, saveIdleTimeoutMs, signal);
+    if (saveProbe.error) {
+      ctx.ui.notify(`Reasoning probe skipped for ${profile.id}: queue scheduler unavailable (${saveProbe.error}).`, "warning");
+    }
+    nextCache.profiles[profile.id] = await refreshProfileCache({
+      profile,
+      runtime,
+      modelsDevModels,
+      discoveryResult: discovery,
+      previous: previousCache.profiles[profile.id],
+      fetcher: fetchWithSignal(signal),
+      probeFetcher: saveProbe.fetcher,
+    });
   }
-  nextCache.profiles[profile.id] = await refreshProfileCache({
-    profile,
-    runtime,
-    modelsDevModels,
-    discoveryResult: discovery,
-    previous: previousCache.profiles[profile.id],
-    fetcher: fetchWithSignal(signal),
-    probeFetcher: saveProbe.fetcher,
-  });
   await writeCache(paths, nextCache);
   const previousGenerated = await loadModelsConfig(paths.generated);
   const generated = generateModelsConfig(config, nextCache, runtime);
@@ -1158,7 +1166,7 @@ export async function saveEndpointProfile(
   await registerEffectiveProviders(pi, generated.config, ctx, previousGenerated.value, config);
   for (const issue of generated.issues) ctx.ui.notify(issue.message, notifyTypeForIssue(issue));
   const data = requiredEndpointManagerData(await loadEndpointManagerData(ctx));
-  return { data, profileId: profile.id, modelCount: Object.keys(nextCache.profiles[profile.id].models).length };
+  return { data, profileId: profile.id, modelCount: Object.keys(nextCache.profiles[profile.id]?.models ?? {}).length };
 }
 
 async function registerEffectiveProviders(
