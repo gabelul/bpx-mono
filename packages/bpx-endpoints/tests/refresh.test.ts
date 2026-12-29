@@ -568,7 +568,7 @@ describe("resolveProfileBaseUrl", () => {
     const secret = "sk-live-secret-in-command";
     const error = await resolveProfileBaseUrl({
       id: "p",
-      baseUrl: `!printf '${secret}' >&2; exit 7`,
+      baseUrl: `!node -e "process.stderr.write('${secret}');process.exit(7)"`,
     }).then(
       () => undefined,
       (thrown: unknown) => thrown as Error,
@@ -581,7 +581,7 @@ describe("resolveProfileBaseUrl", () => {
 
   it("does not leak a credential carried in the command's first word", async () => {
     const secret = "sk-live-secret-as-assignment";
-    const error = await resolveProfileBaseUrl({ id: "p", baseUrl: `!${secret}=x true` }).then(
+    const error = await resolveProfileBaseUrl({ id: "p", baseUrl: `!${secret}=x node -e "process.exit(1)"` }).then(
       () => undefined,
       (thrown: unknown) => thrown as Error,
     );
@@ -590,7 +590,7 @@ describe("resolveProfileBaseUrl", () => {
   });
 
   it("distinguishes empty output from a failing command", async () => {
-    const error = await resolveProfileBaseUrl({ id: "p", baseUrl: "!true" }).then(
+    const error = await resolveProfileBaseUrl({ id: "p", baseUrl: "!node -e \"process.exit(0)\"" }).then(
       () => undefined,
       (thrown: unknown) => thrown as Error,
     );
@@ -598,7 +598,7 @@ describe("resolveProfileBaseUrl", () => {
   });
 
   it("reports a timeout as a kill, not as an exit code", async () => {
-    const error = await resolveProfileBaseUrl({ id: "p", baseUrl: "!sleep 20" }, ).then(
+    const error = await resolveProfileBaseUrl({ id: "p", baseUrl: '!node -e "setTimeout(() => {}, 20000)"' }).then(
       () => undefined,
       (thrown: unknown) => thrown as Error,
     );
@@ -610,7 +610,7 @@ describe("resolveProfileBaseUrl", () => {
   it("redacts a failing command resolved through resolveApiKey too", async () => {
     const { resolveApiKey } = await import("../src/refresh.js");
     const secret = "sk-live-secret-in-stderr";
-    const error = await resolveApiKey(`!printf '${secret}' >&2; exit 3`, "p").then(
+    const error = await resolveApiKey(`!node -e "process.stderr.write('${secret}');process.exit(3)"`, "p").then(
       () => undefined,
       (thrown: unknown) => thrown as Error,
     );
