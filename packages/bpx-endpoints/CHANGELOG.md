@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.8](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.7...bpx-endpoints-v0.10.8) (2026-12-29)
+
+
+### Bug Fixes
+
+* **endpoints:** show refresh outcome in the panel; deflake queue test 6 ([400d3e8](https://github.com/gabelul/bpx-mono/commit/400d3e8ea070b3270692162bb86273c9e96ecc6d))
+
 ## [0.10.7](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.6...bpx-endpoints-v0.10.7) (2026-12-29)
 
 
