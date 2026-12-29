@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.1](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.0...bpx-endpoints-v0.10.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **endpoints:** probe ambiguous reasoning metadata ([2064a5e](https://github.com/gabelul/bpx-mono/commit/2064a5e4eb64937b9b25ed01b192055cd7c7f1b9))
+
 ## [0.10.0](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.9.0...bpx-endpoints-v0.10.0) (2026-12-28)
 
 
