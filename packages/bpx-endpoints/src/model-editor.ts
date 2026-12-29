@@ -89,7 +89,12 @@ export function resolveInheritedModel(input: {
   const overrideAuthoredMap = managedLayers.some((layer) => "thinkingLevelMap" in layer);
   const reasoningAuthored = managedLayers.some((layer) => "reasoning" in layer)
     || (sanitizedCustomWildcard !== undefined && "reasoning" in sanitizedCustomWildcard);
-  return applyReasoningPolicy(layered, profile, overrideAuthoredMap, reasoningEvidence?.[cacheModel.id], reasoningAuthored).model;
+  const evidence = reasoningEvidence?.[cacheModel.id];
+  return applyReasoningPolicy(layered, profile, overrideAuthoredMap, evidence, {
+    reasoningAuthored,
+    candidateReasoning: cacheModel.candidates.some((candidate) => candidate.match !== "fuzzy" && candidate.model.reasoning === true),
+    endpointRejectsEfforts: evidence?.rejected.some((item) => item.effortRelated) ?? false,
+  }).model;
 }
 
 export function effectiveModelWithOverride(inherited: ModelConfig, override: Partial<ModelConfig> | undefined): ModelConfig {

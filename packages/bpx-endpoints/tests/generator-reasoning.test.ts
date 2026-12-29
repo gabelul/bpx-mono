@@ -395,18 +395,85 @@ describe("evidence trust at generate time (advisor regressions)", () => {
 });
 
 describe("live evidence overrides a non-reasoning metadata candidate", () => {
-  it("promotes the model and maps the accepted efforts when the endpoint accepted reasoning_effort", () => {
-    const model = builtInModel("deepseek-v4.1-flash", { reasoning: false, input: ["text"] });
+  /** A cached model whose chosen candidate is non-reasoning but a sibling says reasoning — the tie-break case. */
+  function ambiguousModel(id: string, chosenOverrides: Partial<ModelConfig> = {}): CachedModel {
+    const chosen: ModelConfig = { id, name: id, reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 16384, ...chosenOverrides };
+    const sibling: ModelConfig = { ...chosen, reasoning: true, contextWindow: 1000000, maxTokens: 384000 };
+    return {
+      id,
+      name: id,
+      available: true,
+      candidates: [
+        { sourceId: `pi:aaa:${id}`, sourceType: "pi-built-in", provider: "aaa", modelId: id, match: "exact", model: chosen },
+        { sourceId: `pi:zzz:${id}`, sourceType: "pi-built-in", provider: "zzz", modelId: id, match: "exact", model: sibling },
+      ],
+    };
+  }
+
+  it("promotes the model and maps the accepted efforts", () => {
     const probe = { ...reasoningProbe(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]), modelId: "deepseek-v4.1-flash" };
     const result = generateModelsConfig(
       config,
-      cache({ "endpoint-1": cachedProfile({ "deepseek-v4.1-flash": cachedModel("deepseek-v4.1-flash", model) }, { [probe.modelId]: probe }) }),
-      runtime([model]),
+      cache({ "endpoint-1": cachedProfile({ "deepseek-v4.1-flash": ambiguousModel("deepseek-v4.1-flash") }, { [probe.modelId]: probe }) }),
+      runtime([builtInModel("deepseek-v4.1-flash", { reasoning: false })]),
     );
     const generated = firstModel(result);
     expect(generated.reasoning).toBe(true);
     expect(generated.thinkingLevelMap).toEqual({ off: "none", minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" });
     expect(result.issues.some((issue) => issue.code === "reasoning_policy" && /live evidence/i.test(issue.message))).toBe(true);
+  });
+
+  it("promotes when the endpoint rejected a value, even if no candidate declares reasoning", () => {
+    const model = builtInModel("plain-model", { reasoning: false });
+    const probe = {
+      ...reasoningProbe(["low", "medium"], [{ value: "ultra", status: 400, detail: "Unexpected reasoning effort ultra.", effortRelated: true }]),
+      modelId: "plain-model",
+    };
+    const result = generateModelsConfig(
+      config,
+      cache({ "endpoint-1": cachedProfile({ "plain-model": cachedModel("plain-model", model) }, { [probe.modelId]: probe }) }),
+      runtime([model]),
+    );
+    expect(firstModel(result).reasoning).toBe(true);
+  });
+
+  it("does NOT promote on acceptance alone: a server that ignores reasoning_effort looks identical", () => {
+    const model = builtInModel("plain-model", { reasoning: false });
+    const probe = { ...reasoningProbe(["none", "minimal", "low", "medium", "high", "xhigh", "max"]), modelId: "plain-model" };
+    const result = generateModelsConfig(
+      config,
+      cache({ "endpoint-1": cachedProfile({ "plain-model": cachedModel("plain-model", model) }, { [probe.modelId]: probe }) }),
+      runtime([model]),
+    );
+    expect(firstModel(result).reasoning).toBe(false);
+  });
+
+  it("does not promote when only `none` was accepted", () => {
+    const model = builtInModel("plain-model", { reasoning: false });
+    const probe = { ...reasoningProbe(["none"]), modelId: "plain-model" };
+    const result = generateModelsConfig(
+      config,
+      cache({ "endpoint-1": cachedProfile({ "plain-model": cachedModel("plain-model", model) }, { [probe.modelId]: probe }) }),
+      runtime([model]),
+    );
+    expect(firstModel(result).reasoning).toBe(false);
+  });
+
+  it("does not promote a model whose compat disables reasoning_effort", () => {
+    // pi would never send the field the probe exercised, so the evidence cannot
+    // be acted on.
+    const probe = { ...reasoningProbe(["low", "medium", "high"]), modelId: "deepseek-x" };
+    const result = generateModelsConfig(
+      config,
+      cache({
+        "endpoint-1": cachedProfile(
+          { "deepseek-x": ambiguousModel("deepseek-x", { compat: { supportsReasoningEffort: false } }) },
+          { [probe.modelId]: probe },
+        ),
+      }),
+      runtime([builtInModel("deepseek-x", { reasoning: false })]),
+    );
+    expect(firstModel(result).reasoning).toBe(false);
   });
 
   it("leaves the model non-reasoning when the endpoint cleanly rejected every effort value", () => {
@@ -439,18 +506,48 @@ describe("live evidence overrides a non-reasoning metadata candidate", () => {
   });
 
   it("never overrides a user-authored reasoning:false", () => {
-    const model = builtInModel("deepseek-v4.1-flash", { reasoning: false });
-    const probe = { ...reasoningProbe(["low", "medium", "high"]), modelId: "deepseek-v4.1-flash" };
+    const probe = { ...reasoningProbe(["low", "medium", "high"]), modelId: "deepseek-x" };
     const offConfig: ManagedConfig = {
       version: 1,
-      profiles: { "endpoint-1": profile({ modelOverrides: { "deepseek-v4.1-flash": { reasoning: false } } }) },
+      profiles: { "endpoint-1": profile({ modelOverrides: { "deepseek-x": { reasoning: false } } }) },
     };
     const result = generateModelsConfig(
       offConfig,
-      cache({ "endpoint-1": cachedProfile({ "deepseek-v4.1-flash": cachedModel("deepseek-v4.1-flash", model) }, { [probe.modelId]: probe }) }),
-      runtime([model]),
+      cache({ "endpoint-1": cachedProfile({ "deepseek-x": ambiguousModel("deepseek-x") }, { [probe.modelId]: probe }) }),
+      runtime([builtInModel("deepseek-x", { reasoning: false })]),
     );
     expect(firstModel(result).reasoning).toBe(false);
     expect(firstModel(result).thinkingLevelMap).toBeUndefined();
+  });
+
+  it("an authored thinkingLevelMap survives promotion untouched", () => {
+    const customMap = { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "high", max: "high" };
+    const probe = { ...reasoningProbe(["low", "medium"]), modelId: "deepseek-x" };
+    const mappedConfig: ManagedConfig = {
+      version: 1,
+      profiles: { "endpoint-1": profile({ modelOverrides: { "deepseek-x": { thinkingLevelMap: customMap } } }) },
+    };
+    const result = generateModelsConfig(
+      mappedConfig,
+      cache({ "endpoint-1": cachedProfile({ "deepseek-x": ambiguousModel("deepseek-x") }, { [probe.modelId]: probe }) }),
+      runtime([builtInModel("deepseek-x", { reasoning: false })]),
+    );
+    expect(firstModel(result).thinkingLevelMap).toEqual(customMap);
+  });
+
+  it("manual reasoningEfforts win over promotion", () => {
+    const probe = { ...reasoningProbe(["low", "medium", "high", "xhigh"]), modelId: "deepseek-x" };
+    const manualConfig: ManagedConfig = {
+      version: 1,
+      profiles: { "endpoint-1": profile({ reasoningEfforts: ["low"] }) },
+    };
+    const result = generateModelsConfig(
+      manualConfig,
+      cache({ "endpoint-1": cachedProfile({ "deepseek-x": ambiguousModel("deepseek-x") }, { [probe.modelId]: probe }) }),
+      runtime([builtInModel("deepseek-x", { reasoning: false })]),
+    );
+    const generated = firstModel(result);
+    expect(generated.reasoning).toBe(true);
+    for (const level of Object.keys(generated.thinkingLevelMap!)) expect(generated.thinkingLevelMap![level]).toBe("low");
   });
 });

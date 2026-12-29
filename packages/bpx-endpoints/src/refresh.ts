@@ -136,7 +136,7 @@ export async function discoverEndpointModels(profile: EndpointProfile, fetcher: 
 }
 
 async function discoverFromUrl(profile: EndpointProfile, url: string, fetcher: Fetcher): Promise<{ models: EndpointModel[]; warnings: string[] }> {
-  const headers = await discoveryHeaders(profile);
+  const { headers, secrets } = await discoveryHeaders(profile);
   let response: Response;
   try {
     response = await fetchWithRetry({ fetcher, url, init: { headers }, timeoutMs: DISCOVERY_TIMEOUT_MS, retries: MAX_RETRIES });
@@ -144,17 +144,12 @@ async function discoverFromUrl(profile: EndpointProfile, url: string, fetcher: F
     throw describeDiscoveryFetchError(profile, url, error);
   }
   if (!response.ok) {
-    // Never echo the key back: a provider that repeats the credential in its
-    // error body would otherwise put it in the dialog and in copied output.
-    const snippet = await responseBodySnippet(response);
-    const resolvedKey = await resolveApiKey(profile.apiKey, profile.id).catch(() => undefined);
-    throw endpointDiscoveryHttpError(
-      profile.id,
-      response.status,
-      url,
-      profile.apiKey,
-      snippet === undefined ? undefined : resolvedKey ? snippet.split(resolvedKey).join("********") : snippet,
-    );
+    // Never echo a credential back: a provider that repeats the key in its error
+    // body would otherwise put it in the dialog and in copied output. Redaction
+    // runs on the values that were actually sent, before any truncation, so a
+    // secret cannot survive as a fragment of a clipped string.
+    const snippet = await responseBodySnippet(response, secrets);
+    throw endpointDiscoveryHttpError(profile.id, response.status, url, profile.apiKey, snippet);
   }
   let payload: unknown;
   try {
@@ -208,10 +203,13 @@ export async function fetchWithRetry(input: {
  * the key is wrong, expired, or simply not allowed to list models. Bounded so a
  * stray HTML error page cannot flood the dialog.
  */
-async function responseBodySnippet(response: Response): Promise<string | undefined> {
+async function responseBodySnippet(response: Response, secrets: string[] = []): Promise<string | undefined> {
   try {
-    const text = (await response.text()).replace(/\s+/g, " ").trim();
+    let text = (await response.text()).replace(/\s+/g, " ").trim();
     if (!text) return undefined;
+    for (const secret of secrets) {
+      if (secret.length >= 8) text = text.split(secret).join("********");
+    }
     return text.length > 200 ? `${text.slice(0, 200)}…` : text;
   } catch {
     return undefined;
@@ -730,16 +728,21 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function discoveryHeaders(profile: EndpointProfile): Promise<Headers> {
+async function discoveryHeaders(profile: EndpointProfile): Promise<{ headers: Headers; secrets: string[] }> {
   const resolvedKey = await resolveApiKey(profile.apiKey, profile.id);
+  const secrets: string[] = [];
   const headers = new Headers();
-  if (resolvedKey !== undefined) headers.set("Authorization", `Bearer ${resolvedKey}`);
+  if (resolvedKey !== undefined) {
+    headers.set("Authorization", `Bearer ${resolvedKey}`);
+    secrets.push(resolvedKey);
+  }
   for (const [key, value] of Object.entries(profile.headers ?? {})) {
     const resolvedValue = await resolveApiKey(value, profile.id);
     if (resolvedValue === undefined) throw new Error(`Profile ${profile.id}: header ${key} has no value`);
     headers.set(key, resolvedValue);
+    secrets.push(resolvedValue);
   }
-  return headers;
+  return { headers, secrets };
 }
 
 function firstNonEmptyString(...values: unknown[]): string | undefined {

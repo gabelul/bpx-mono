@@ -224,7 +224,12 @@ describe("batch source grouping", () => {
 describe("model editor reasoning agreement with the generator", () => {
   it("shows a non-reasoning metadata model as reasoning when live evidence accepted efforts", () => {
     const base = model("m", { reasoning: false });
-    const cache = cached("m", [candidate("pi:aaa:m", "pi-built-in", "aaa", base)]);
+    // Same tie-break case as the generator: the chosen row says non-reasoning,
+    // a sibling declares reasoning.
+    const cache = cached("m", [
+      candidate("pi:aaa:m", "pi-built-in", "aaa", base),
+      candidate("pi:zzz:m", "pi-built-in", "zzz", model("m", { reasoning: true })),
+    ]);
     const p = profile();
     const inherited = resolveInheritedModel({
       profile: p,

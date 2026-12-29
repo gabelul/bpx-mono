@@ -4,6 +4,19 @@ import { migrateLegacyReasoningCache, supportedEffortsFromResult } from "./reaso
 import { detectQueueGroupConflicts, queueTransportDiagnostic, resolveEndpointQueueConfig } from "./queue-config.js";
 import type { ReasoningProbeResult } from "./types.js";
 
+/**
+ * A "$..." value that is a credential rather than a variable: `$sk-abc…`,
+ * `$AIza…`. Balanced `${NAME}` and plain `$NAME` are references however odd the
+ * name looks — process.env accepts more names than a shell does.
+ */
+function looksLikeApiKeyReference(value: string): boolean {
+  if (/^\$\{[^}]+\}$/.test(value)) return false;
+  if (!value.startsWith("$")) return false;
+  const name = value.slice(1);
+  if (/^(?:sk|pk|rk|r8|xai|gsk|hf)[-_]/i.test(name)) return true;
+  return name.length > 32 && /[A-Za-z]/.test(name) && /[0-9]/.test(name);
+}
+
 export function buildDoctorReport(input: {
   configDir: string;
   managed: FileLoadResult<ManagedConfig>;
@@ -43,7 +56,7 @@ export function buildDoctorReport(input: {
       const hasAuthHeader = Object.keys(profile.headers ?? {}).some((key) => key.toLowerCase() === "authorization");
       // "$NAME" is a variable reference; a $-prefixed value that is not a valid
       // name is a pasted key that can never resolve, and it fails every request.
-      if (profile.apiKey !== undefined && profile.apiKey.startsWith("$") && !/^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(profile.apiKey)) {
+      if (profile.apiKey !== undefined && profile.apiKey.startsWith("$") && looksLikeApiKeyReference(profile.apiKey)) {
         pushIssue(issues, {
           level: "error",
           code: "api_key_not_a_reference",

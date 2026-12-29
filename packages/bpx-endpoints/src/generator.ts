@@ -114,7 +114,12 @@ function buildModelsForProfile(
     // An explicit reasoning toggle is user intent and outranks policy.
     const reasoningAuthored = overrides.some((override) => "reasoning" in override);
     let model = applyModelOverride({ ...base, id: cachedModel.id, api }, ...overrides);
-    const reasoning = applyReasoningPolicy(model, profile, overrideAuthoredMap, profileReasoning?.[cachedModel.id], reasoningAuthored);
+    const modelEvidence = profileReasoning?.[cachedModel.id];
+    const reasoning = applyReasoningPolicy(model, profile, overrideAuthoredMap, modelEvidence, {
+      reasoningAuthored,
+      candidateReasoning: cachedModel.candidates.some((candidate) => candidate.match !== "fuzzy" && candidate.model.reasoning === true),
+      endpointRejectsEfforts: modelEvidence?.rejected.some((item) => item.effortRelated) ?? false,
+    });
     model = reasoning.model;
     if (reasoning.note) notes.push({ modelId: cachedModel.id, note: reasoning.note });
     result.push(stripTransportFields(model));
@@ -133,16 +138,28 @@ function buildModelsForProfile(
  *    when available, otherwise the canonical set.
  * 2. Manual profile reasoningEfforts (user config, wins over probe by design).
  * 3. Per-model probe/mined evidence. Evidence is model-scoped: a sibling's
- *    accepted set is never reused. Evidence also promotes a model that
- *    metadata registered as non-reasoning — see below.
+ *    accepted set is never reused.
  * 4. Canonical low/medium/high when nothing is known.
+ *
+ * Promotion (registering a model metadata calls non-reasoning as reasoning) is
+ * deliberately weakest: it only fires when nothing above decided, and only on
+ * evidence that the parameter is actually understood rather than ignored.
  */
+export interface ReasoningPolicyHints {
+  /** The user set `reasoning` on this model themselves: never change it. */
+  reasoningAuthored?: boolean;
+  /** A metadata candidate for this model declares reasoning support. */
+  candidateReasoning?: boolean;
+  /** The endpoint rejected at least one probed effort value: it validates the parameter. */
+  endpointRejectsEfforts?: boolean;
+}
+
 export function applyReasoningPolicy(
   model: ModelConfig,
   profile: EndpointProfile,
   overrideAuthoredMap: boolean,
   evidence: ReasoningProbeResult | undefined,
-  reasoningAuthored = false,
+  hints: ReasoningPolicyHints = {},
 ): { model: ModelConfig; note?: string } {
   // Effective API: a per-model override may route this model differently from
   // the profile default — policy and probe payloads must follow it.
@@ -167,23 +184,6 @@ export function applyReasoningPolicy(
     parsedAt <= nowMs &&
     nowMs - parsedAt <= REASONING_EVIDENCE_TTL_MS;
 
-  // Non-reasoning models are untouched EXCEPT when the endpoint's own evidence
-  // contradicts the metadata: candidate rows tie-break alphabetically, so the
-  // first match can be a provider that says reasoning:false for a model the
-  // endpoint demonstrably serves with reasoning_effort. Accepted or advertised
-  // efforts are primary evidence — they win over a third-party catalog claim.
-  // A user-authored reasoning flag is never overridden this way.
-  if (!model.reasoning) {
-    if (reasoningAuthored || !usableEvidence || evidence === undefined) return { model };
-    const derived = supportedEffortsFromResult(evidence);
-    if (!derived.efforts || derived.efforts.length === 0) return { model };
-    const built = buildReasoningModel({ reasoning: true, supportedEfforts: derived.efforts, inconclusive: derived.inconclusive });
-    return {
-      model: { ...model, reasoning: built.reasoning, thinkingLevelMap: built.map },
-      note: built.note ?? `Metadata registered this model as non-reasoning but the endpoint accepted ${derived.efforts.join("/")} for reasoning_effort — registered as reasoning from live evidence.`,
-    };
-  }
-
   if (overrideAuthoredMap && model.thinkingLevelMap !== undefined) {
     const authored = model.thinkingLevelMap;
     const missing = PI_THINKING_LEVELS.filter((level) => authored[level] === undefined);
@@ -201,16 +201,52 @@ export function applyReasoningPolicy(
     return { model: { ...model, reasoning: built.reasoning, thinkingLevelMap: built.map }, note: built.note };
   }
 
-  if (usableEvidence && evidence !== undefined) {
+  // Evidence refines a model metadata already calls reasoning. A non-reasoning
+  // model never reaches this branch: promotion is the guarded path below.
+  if (model.reasoning && usableEvidence && evidence !== undefined) {
     const derived = supportedEffortsFromResult(evidence);
     const built = buildReasoningModel({ reasoning: true, supportedEfforts: derived.efforts, inconclusive: derived.inconclusive });
     return { model: { ...model, reasoning: built.reasoning, thinkingLevelMap: built.map }, note: built.note };
   }
 
+  if (!model.reasoning) return promoteFromEvidence(model, effectiveApi, evidence, usableEvidence, hints);
+
   if (isCompleteThinkingLevelMap(model.thinkingLevelMap)) {
     return { model };
   }
   return { model: { ...model, thinkingLevelMap: { ...CANONICAL_THINKING_LEVEL_MAP } } };
+}
+
+/**
+ * Last-resort promotion for a model metadata calls non-reasoning.
+ *
+ * Candidate rows tie-break alphabetically, so the chosen row can be a provider
+ * that says reasoning:false for a model the endpoint serves with
+ * reasoning_effort. Two guards keep that from inventing capability: an HTTP 200
+ * only proves the parameter was tolerated (several OpenAI-compatible servers
+ * ignore unknown fields), and a compat block that disables reasoning_effort
+ * means pi would never send the field the probe exercised.
+ */
+function promoteFromEvidence(
+  model: ModelConfig,
+  effectiveApi: string,
+  evidence: ReasoningProbeResult | undefined,
+  usableEvidence: boolean,
+  hints: ReasoningPolicyHints,
+): { model: ModelConfig; note?: string } {
+  if (hints.reasoningAuthored || !usableEvidence || evidence === undefined) return { model };
+  if (model.compat?.supportsReasoningEffort === false) return { model };
+  const derived = supportedEffortsFromResult(evidence);
+  const accepted = derived.efforts ?? [];
+  // `none` alone says nothing: it is the value every server accepts.
+  if (!accepted.some((effort) => effort !== "none" && effort !== "off")) return { model };
+  const understood = hints.endpointRejectsEfforts === true || hints.candidateReasoning === true;
+  if (!understood) return { model };
+  const built = buildReasoningModel({ reasoning: true, supportedEfforts: accepted, inconclusive: derived.inconclusive });
+  return {
+    model: { ...model, reasoning: built.reasoning, thinkingLevelMap: built.map },
+    note: built.note ?? `Metadata registered this model as non-reasoning but ${effectiveApi} accepted ${accepted.join("/")} for reasoning_effort — registered as reasoning from live evidence.`,
+  };
 }
 
 /** Best-effort map for filling the missing keys of a user-authored map. */

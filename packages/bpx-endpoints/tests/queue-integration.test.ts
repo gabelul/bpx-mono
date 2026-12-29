@@ -248,13 +248,17 @@ describe("cross-process queue integration", () => {
 		const first = requestThrough(runtime, `${upstream.baseUrl}/chat/completions`, { model: "model-a" });
 		await waitFor(() => upstream.stats.totalRequests === 1, 3000, "first upstream request");
 		const second = requestThrough(runtime, `${upstream.baseUrl}/chat/completions`, { model: "model-b" });
-		await waitFor(async () => (await runtime.getStatus())?.totals.waiting === 1, 15_000, "queued second model");
-		const status = await runtime.getStatus();
-		const group = status?.groups[0];
-		expect(group?.active[0]?.model).toBe("model-a");
-		expect(group?.waiting[0]?.model).toBe("model-b");
-		releaseActive(); // nothing else can finish the first request
-		const results = await Promise.all([first, second]);
+		let results: Array<{ status: number }>;
+		try {
+			await waitFor(async () => (await runtime.getStatus())?.totals.waiting === 1, 15_000, "queued second model");
+			const status = await runtime.getStatus();
+			const group = status?.groups[0];
+			expect(group?.active[0]?.model).toBe("model-a");
+			expect(group?.waiting[0]?.model).toBe("model-b");
+		} finally {
+			releaseActive(); // always free the slot, even when an assertion above failed
+		}
+		results = await Promise.all([first, second]);
 		expect(results.map((result) => result.status)).toEqual([200, 200]);
 		expect(upstream.stats.requests.map((record) => (record.bodyText ? JSON.parse(record.bodyText).model : undefined))).toEqual(["model-a", "model-b"]);
 		expect(upstream.stats.peakConcurrency).toBe(1);
@@ -285,18 +289,22 @@ describe("cross-process queue integration", () => {
 			policy: testPolicy({ maxConcurrent: 1 }),
 			requests: [{ url: `${upstream.baseUrl}/chat/completions`, model: "queued" }],
 		});
-		await waitFor(async () => (await runtime.getStatus())?.totals.waiting === 1, 15_000, "queued child request");
-		const status = await runtime.getStatus();
-		const queuedId = status?.groups[0]?.waiting[0]?.id;
-		expect(queuedId).toBeTruthy();
-		const cancelResult = await runtime.command("cancel", { requestId: queuedId, allowActive: false });
-		expect(cancelResult.ok).toBe(true);
-		const childResult = await queuedChild.done;
+		let childResult: Awaited<typeof queuedChild.done>;
+		try {
+			await waitFor(async () => (await runtime.getStatus())?.totals.waiting === 1, 15_000, "queued child request");
+			const status = await runtime.getStatus();
+			const queuedId = status?.groups[0]?.waiting[0]?.id;
+			expect(queuedId).toBeTruthy();
+			const cancelResult = await runtime.command("cancel", { requestId: queuedId, allowActive: false });
+			expect(cancelResult.ok).toBe(true);
+			childResult = await queuedChild.done;
+		} finally {
+			releaseActive(); // always free the slot, even when an assertion above failed
+		}
 		expect(childResult.code).toBe(0);
 		const childPayload = childResult.json as { results: Array<{ status: number }> };
 		expect(childPayload.results[0]?.status).toBe(503);
 		expect(upstream.stats.totalRequests).toBe(1);
-		releaseActive(); // nothing else can finish the active request
 		expect((await active).status).toBe(200);
 		const finalStatus = await runtime.getStatus();
 		expect(finalStatus?.groups[0]?.stats.canceled).toBe(1);

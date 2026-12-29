@@ -472,11 +472,21 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
       this.options.tui.requestRender();
       return;
     }
+    const before = this.data.cache?.profiles[profile.id]?.refreshedAt;
     this.runBusy(
       "Refreshing endpoint…",
       (signal) => this.options.operations.refresh(profile.id, signal),
       (next) => {
         this.data = next;
+        // The command layer records a failed discovery as a warning and keeps the
+        // old cache. Trust the timestamp, not the absence of a throw: a 401 must
+        // not be reported as a successful refresh.
+        const after = next.cache?.profiles[profile.id]?.refreshedAt;
+        if (after === undefined || after === before) {
+          const issue = next.doctor.issues.find((item) => item.profileId === profile.id && item.level !== "info");
+          this.notice = { type: "error", message: `Refresh failed for ${profile.id}${issue ? ` · ${issue.code}` : ""} — previous cache kept.${issue ? ` ${issue.message}` : ""}` };
+          return;
+        }
         const models = Object.keys(next.cache?.profiles[profile.id]?.models ?? {}).length;
         this.notice = { type: "info", message: `Refreshed ${profile.id} · ${models} model${models === 1 ? "" : "s"}.` };
       },
@@ -490,12 +500,23 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
       this.options.tui.requestRender();
       return;
     }
+    const before = new Map(Object.entries(this.data.cache?.profiles ?? {}).map(([id, cached]) => [id, cached.refreshedAt]));
     this.runBusy(
       "Refreshing endpoints…",
       (signal) => this.options.operations.refresh(undefined, signal),
       (next) => {
         this.data = next;
-        this.notice = { type: "info", message: `Refreshed ${enabled} enabled endpoint${enabled === 1 ? "" : "s"} · disabled ones are skipped.` };
+        const enabledNow = Object.values(next.config.profiles).filter((profile) => profile.enabled);
+        const refreshed = enabledNow.filter((profile) => {
+          const after = next.cache?.profiles[profile.id]?.refreshedAt;
+          return after !== undefined && after !== before.get(profile.id);
+        });
+        const failed = enabledNow.length - refreshed.length;
+        const skipped = Object.values(next.config.profiles).length - enabledNow.length;
+        const skipNote = skipped > 0 ? ` · ${skipped} disabled skipped` : "";
+        this.notice = failed === 0
+          ? { type: "info", message: `Refreshed ${refreshed.length} enabled endpoint${refreshed.length === 1 ? "" : "s"}${skipNote}.` }
+          : { type: "warning", message: `Refreshed ${refreshed.length} of ${enabledNow.length} enabled endpoint${enabledNow.length === 1 ? "" : "s"} — ${failed} failed, previous cache kept${skipNote}.` };
       },
     );
   }
@@ -2923,7 +2944,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   /** Prompt plumbing for operations that need a question while this screen owns the input. */
   private prompts(): ManagerPrompts {
     return {
-      confirm: async (title, message) => (await this.askPrompt("confirm", title, message)) === true,
+      confirm: async (title, message) => (await this.askPrompt("confirm", title, message, undefined, { defaultYes: false })) === true,
       input: async (title, initial) => {
         const answer = await this.askPrompt("input", title, "", initial);
         return typeof answer === "string" ? answer : undefined;
@@ -2931,7 +2952,16 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     };
   }
 
-  private askPrompt(kind: "confirm" | "input", title: string, message: string, initial?: string): Promise<boolean | string | undefined> {
+  private askPrompt(
+    kind: "confirm" | "input",
+    title: string,
+    message: string,
+    initial?: string,
+    options: { defaultYes?: boolean } = {},
+  ): Promise<boolean | string | undefined> {
+    // A prompt already up is never silently dropped: the older question is
+    // declined first, so its caller cannot be left awaiting forever.
+    this.settlePrompt("superseded");
     const input = new Input();
     // The prompt owns the keyboard while it is up, so its input renders live.
     input.focused = true;
@@ -2940,16 +2970,19 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
       input.handleInput("\x1b[F"); // cursor at the end, like ctx.ui.input prefills
     }
     return new Promise((resolve) => {
-      this.prompt = { kind, title, message, input, yesSelected: true, resolve };
+      this.prompt = { kind, title, message, input, yesSelected: options.defaultYes ?? kind !== "confirm", resolve };
       this.options.tui.requestRender();
     });
   }
 
-  private settlePrompt(value: boolean | string | undefined): void {
+  private settlePrompt(value: boolean | string | undefined | "superseded"): void {
     const prompt = this.prompt;
+    if (!prompt) return;
     this.prompt = undefined;
-    this.options.tui.requestRender();
-    prompt?.resolve(value);
+    // A superseded question answers "no"/"cancel"; anything else would let a
+    // caller act on an answer the user never gave.
+    prompt.resolve(value === "superseded" ? (prompt.kind === "confirm" ? false : undefined) : value);
+    if (value !== "superseded") this.options.tui.requestRender();
   }
 
   private handlePromptInput(data: string): void {
@@ -2980,7 +3013,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   private renderPrompt(width: number): string[] {
     const t = this.theme();
     const prompt = this.prompt!;
-    const lines: string[] = [this.formTitleLine(prompt.title, width), padLine("", width)];
+    const lines: string[] = [padLine(t.bold(prompt.title), width), padLine("", width)];
     if (prompt.message) lines.push(...noticeLines(prompt.message, width, (text) => text));
     lines.push(padLine("", width));
     let selectedLine = -1;
@@ -3010,6 +3043,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
   private close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.settlePrompt(false); // never leave an operation awaiting an answer
     this.activeAbort?.abort();
     this.options.done();
   }
@@ -3028,9 +3062,10 @@ function authValue(mode: EndpointAuthMode, value: string): string | undefined {
   if (!trimmed) throw new Error(`Authentication (${AUTH_MODE_LABELS[mode]}) requires a value`);
   if (mode === "environment") {
     const varName = trimmed.replace(/^\$+/, "");
-    // A pasted key saved as $NAME becomes a variable reference that can never
-    // resolve — the most common way this field goes wrong.
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(varName)) {
+    // Refuse only what is recognizably a pasted key — the mistake this field
+    // invites. Unusual-but-real variable names still resolve at runtime
+    // (process.env is not limited to shell identifiers), so they are allowed.
+    if (looksLikeApiKey(varName)) {
       throw new Error(
         "Authentication (Environment variable) needs a variable name such as OPENAI_API_KEY, but this looks like the key itself. Switch Authentication to API key to paste the key.",
       );
@@ -3041,11 +3076,17 @@ function authValue(mode: EndpointAuthMode, value: string): string | undefined {
   return trimmed;
 }
 
+/** Heuristic for "this is a credential, not an identifier": prefixes vendors use, or long opaque tokens. */
+function looksLikeApiKey(value: string): boolean {
+  if (/^(?:sk|pk|rk|r8|xai|gsk|hf)[-_]/i.test(value)) return true;
+  return value.length > 32 && /[A-Za-z]/.test(value) && /[0-9]/.test(value);
+}
+
 /** A pasted key saved in the wrong mode is a key, not a variable: move it to API key instead of dropping it. */
 function carryAuthValue(mode: EndpointAuthMode, previousMode: EndpointAuthMode, previousValue: string): string {
   const value = previousValue.trim();
   if (!value) return "";
-  const looksLikeKeyInEnvMode = previousMode === "environment" && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(value.replace(/^\$+/, ""));
+  const looksLikeKeyInEnvMode = previousMode === "environment" && looksLikeApiKey(value.replace(/^\$+/, ""));
   return mode === "literal" && looksLikeKeyInEnvMode ? value.replace(/^\$+/, "") : "";
 }
 
@@ -3054,7 +3095,7 @@ function authDisplay(draft: EndpointDraft): string {
   if (draft.authMode === "environment") {
     const varName = draft.authValue.replace(/^\$+/, "");
     if (!varName) return "Environment · <required>";
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(varName)) return "⚠ Environment · not a variable name · use API key";
+    if (looksLikeApiKey(varName)) return "⚠ Environment · looks like a key, not a variable · use API key";
     return `Environment · $${varName}`;
   }
   if (draft.authMode === "command") return draft.authValue ? "Shell command · configured" : "Shell command · <required>";
