@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.6](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.5...bpx-endpoints-v0.10.6) (2026-12-29)
+
+
+### Bug Fixes
+
+* **endpoints:** stop saving a pasted key as $NAME ([cdcccfb](https://github.com/gabelul/bpx-mono/commit/cdcccfbe582753440e4e601c102c29e3e6f1c5a1))
+
 ## [0.10.5](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.4...bpx-endpoints-v0.10.5) (2026-12-29)
 
 
