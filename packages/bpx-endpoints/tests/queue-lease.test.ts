@@ -223,7 +223,9 @@ describe("lease-mode scheduler transport", () => {
 
 	it("retries a busy 429 through the scheduler and waits for the next grant", async () => {
 		const agentDir = freshAgentDir();
-		const runtime = runtimeFor(agentDir, [route("busy", { policy: policy({ maxRetries: 1, retryDelayMs: 30 }) })]);
+		// The requeue is visible only while the cooldown runs: at 30ms the retry
+		// could be granted again before any status read observed the queue.
+		const runtime = runtimeFor(agentDir, [route("busy", { policy: policy({ maxRetries: 1, retryDelayMs: 600 }) })]);
 		const lease = await runtime.openLeaseForUrl(UPSTREAM, { model: "m" });
 		const leaseId = lease.currentLeaseId!;
 		const busy = await lease.reportBusy("429 Your stream is busy with another request.");
@@ -232,6 +234,7 @@ describe("lease-mode scheduler transport", () => {
 		// The retry re-queues asynchronously: a single immediate status read
 		// raced the scheduler under load. Wait for the observable state.
 		await waitFor(async () => (await runtime.getStatus())?.groups[0]?.waitingCount === 1, 3000, "retry waiting in the queue");
+		expect((await runtime.getStatus())?.groups[0]?.stats.retried).toBe(1);
 		const grant = await lease.waitForGrant(3000);
 		expect(grant.leaseId).toBe(leaseId);
 		expect(grant.retries).toBe(1);

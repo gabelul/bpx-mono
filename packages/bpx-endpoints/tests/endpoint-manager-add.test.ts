@@ -475,9 +475,9 @@ describe("pasted keys cannot be saved as a variable reference", () => {
     const m = createManager({ profile: baseProfile(), onSave: (p) => { saved = p; } });
     m.overlay.handleInput("e");
     chooseAuthMode(m.overlay, "Environment variable");
-    m.overlay.handleInput("sk-res-pasted-by-mistake");
+    m.overlay.handleInput("sk-res-4f9a2c7b1d8e3f605a4b2c9d8e7f6a5b4c3d2e1f");
     m.overlay.handleInput("\r");
-    expect(m.render()).toContain("not a variable name · use API key");
+    expect(m.render()).toContain("looks like a key, not a variable · use API key");
     m.overlay.handleInput("\x13"); // save
     await settle();
     expect(saved).toBeUndefined();
@@ -486,16 +486,28 @@ describe("pasted keys cannot be saved as a variable reference", () => {
 
   it("carries a key pasted into Environment mode over to API key instead of dropping it", async () => {
     let saved: EndpointProfile | undefined;
-    const m = createManager({ profile: baseProfile({ apiKey: "$sk-res-pasted-by-mistake" }), onSave: (p) => { saved = p; } });
+    const m = createManager({ profile: baseProfile({ apiKey: "$sk-res-4f9a2c7b1d8e3f605a4b2c9d8e7f6a5b4c3d2e1f" }), onSave: (p) => { saved = p; } });
     m.overlay.handleInput("e");
-    expect(m.render()).toContain("not a variable name · use API key");
+    expect(m.render()).toContain("looks like a key, not a variable · use API key");
     chooseAuthMode(m.overlay, "API key");
     // The key came along: the field offers to keep it, and saving writes it as a plain key.
     expect(m.render()).toContain("blank keeps stored key");
     m.overlay.handleInput("\r");
     m.overlay.handleInput("\x13");
     await settle();
-    expect(saved?.apiKey).toBe("sk-res-pasted-by-mistake");
+    expect(saved?.apiKey).toBe("sk-res-4f9a2c7b1d8e3f605a4b2c9d8e7f6a5b4c3d2e1f");
+  });
+
+  it("accepts an unusual but real variable name", async () => {
+    // process.env is not limited to shell identifiers: an existing config with
+    // an odd name must keep working rather than fail save-time validation.
+    let saved: EndpointProfile | undefined;
+    const m = createManager({ profile: baseProfile({ apiKey: "$Vendor.Key-1" }), onSave: (p) => { saved = p; } });
+    m.overlay.handleInput("e");
+    expect(m.render()).toContain("Environment · $Vendor.Key-1");
+    m.overlay.handleInput("\x13");
+    await settle();
+    expect(saved?.apiKey).toBe("$Vendor.Key-1");
   });
 
   it("accepts a real variable name in the same mode", async () => {

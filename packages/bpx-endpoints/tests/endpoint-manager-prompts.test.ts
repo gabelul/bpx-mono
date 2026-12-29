@@ -16,7 +16,27 @@ function profile(overrides: Partial<EndpointProfile> = {}): EndpointProfile {
   };
 }
 
-function makeOverlay(operations: Partial<EndpointManagerOperations>, profileOverrides: Partial<EndpointProfile> = {}): {
+function cacheEntry(refreshedAt: string, models: number) {
+  const entries: Record<string, unknown> = {};
+  for (let index = 0; index < models; index += 1) entries[`m${index}`] = { id: `m${index}`, name: `m${index}`, available: true, candidates: [] };
+  return { refreshedAt, endpointModels: [], warnings: [], models: entries } as never;
+}
+
+function freshData(cache: Record<string, unknown>, extraProfiles: Record<string, EndpointProfile> = {}): EndpointManagerData {
+  const profiles: Record<string, EndpointProfile> = { p: profile(), ...extraProfiles };
+  return {
+    config: { version: 1, profiles },
+    cache: { version: 1, profiles: cache } as never,
+    doctor: { issues: [] } as never,
+    runtimeApis: ["openai-completions"],
+  };
+}
+
+function makeOverlay(
+  operations: Partial<EndpointManagerOperations>,
+  profileOverrides: Partial<EndpointProfile> = {},
+  initialCache?: Record<string, unknown>,
+): {
   overlay: EndpointManagerSessionOverlay;
   render(): string;
   deleted: string[];
@@ -26,6 +46,7 @@ function makeOverlay(operations: Partial<EndpointManagerOperations>, profileOver
   const answers: Array<boolean | string | undefined> = [];
   const data: EndpointManagerData = {
     config: { version: 1, profiles: { p: profile(profileOverrides) } },
+    ...(initialCache ? { cache: { version: 1, profiles: { p: initialCache.p, ...initialCache } } as never } : {}),
     doctor: { issues: [] } as never,
     runtimeApis: ["openai-completions"],
   };
@@ -64,7 +85,8 @@ describe("endpoint manager asks destructive questions in its own UI", () => {
     const view = m.render();
     expect(view).toContain("Delete Endpoint");
     expect(view).toContain("Delete p?");
-    expect(view).toContain("→ Yes");
+    // Destructive asks default to No: an accidental Enter must not delete.
+    expect(view).toContain("→ No");
     expect(view).toContain("No");
     // The list is covered while the question is up.
     expect(view).not.toContain("enter models · a add");
@@ -73,10 +95,18 @@ describe("endpoint manager asks destructive questions in its own UI", () => {
   it("deletes only when Yes is chosen", async () => {
     const confirmed = makeOverlay({});
     confirmed.overlay.handleInput("x");
+    confirmed.overlay.handleInput("k"); // No -> Yes
     confirmed.overlay.handleInput("\r");
     await settle();
     expect(confirmed.answers).toEqual([true]);
     expect(confirmed.deleted).toEqual(["p"]);
+
+    const accidentalEnter = makeOverlay({});
+    accidentalEnter.overlay.handleInput("x");
+    accidentalEnter.overlay.handleInput("\r"); // default row is No
+    await settle();
+    expect(accidentalEnter.answers).toEqual([false]);
+    expect(accidentalEnter.deleted).toEqual([]);
 
     const declined = makeOverlay({});
     declined.overlay.handleInput("x");
@@ -95,6 +125,9 @@ describe("endpoint manager asks destructive questions in its own UI", () => {
   it("moves between Yes and No with the arrows", async () => {
     const m = makeOverlay({});
     m.overlay.handleInput("x");
+    expect(m.render()).toContain("→ No");
+    m.overlay.handleInput("k");
+    expect(m.render()).toContain("→ Yes");
     m.overlay.handleInput("j");
     expect(m.render()).toContain("→ No");
     m.overlay.handleInput("\r");
@@ -141,23 +174,13 @@ describe("refresh from the list", () => {
     expect(m.render()).toContain("is disabled — nothing was refreshed");
   });
 
-  it("reports the model count after a single refresh", async () => {
+  it("reports the model count when the cache timestamp moved", async () => {
     let refreshId: string | undefined;
     const m = makeOverlay({
       refresh: async (profileId) => {
         refreshId = profileId;
-        return {
-          config: { version: 1, profiles: { p: profile() } },
-          doctor: { issues: [] },
-          runtimeApis: ["openai-completions"],
-          cache: { version: 1, profiles: { p: { refreshedAt: new Date().toISOString(), endpointModels: [], warnings: [], models: { a: {} as never, b: {} as never } } } },
-        } as never;
+        return freshData({ p: cacheEntry("2026-12-29T12:00:00.000Z", 2) });
       },
-      toggleProfileEnabled: async () => ({
-        config: { version: 1, profiles: { p: profile({ enabled: false }) } },
-        doctor: { issues: [] },
-        runtimeApis: ["openai-completions"],
-      }) as never,
     });
     m.overlay.handleInput("r");
     await settle();
@@ -165,22 +188,42 @@ describe("refresh from the list", () => {
     expect(m.render()).toContain("Refreshed p · 2 models");
   });
 
-  it("refreshes every enabled endpoint and says disabled ones are skipped", async () => {
-    let called = 0;
-    const m = makeOverlay({
-      refresh: async (profileId) => {
-        called += 1;
-        expect(profileId).toBeUndefined(); // bulk refresh names no profile
-        return {
-          config: { version: 1, profiles: { p: profile() } },
-          doctor: { issues: [] },
-          runtimeApis: ["openai-completions"],
-        } as never;
+  it("reports a failed refresh instead of claiming success on the stale cache", async () => {
+    // Discovery failed: the command layer keeps the previous cache entry, so the
+    // timestamp does not move. That must not read as a successful refresh.
+    const m = makeOverlay(
+      {
+        refresh: async () => freshData({ p: cacheEntry("2026-12-20T09:00:00.000Z", 1) }),
       },
-    });
+      {},
+      { p: cacheEntry("2026-12-20T09:00:00.000Z", 1) },
+    );
+    m.overlay.handleInput("r");
+    await settle();
+    const view = m.render();
+    expect(view).toContain("Refresh failed for p");
+    expect(view).toContain("previous cache kept");
+    expect(view).not.toContain("Refreshed p ·");
+  });
+
+  it("counts only endpoints whose cache actually moved in a bulk refresh", async () => {
+    let calls = 0;
+    const m = makeOverlay(
+      {
+        refresh: async (profileId) => {
+          calls += 1;
+          expect(profileId).toBeUndefined(); // bulk refresh names no profile
+          return freshData({ p: cacheEntry("2026-12-29T12:00:00.000Z", 2), q: cacheEntry("2026-12-01T00:00:00.000Z", 1) }, { q: profile({ id: "q", name: "Q" }) });
+        },
+      },
+      {},
+      { p: cacheEntry("2026-12-20T00:00:00.000Z", 1), q: cacheEntry("2026-12-01T00:00:00.000Z", 1) },
+    );
     m.overlay.handleInput("R");
     await settle();
-    expect(called).toBe(1);
-    expect(m.render()).toContain("disabled ones are skipped");
+    expect(calls).toBe(1);
+    const view = m.render();
+    expect(view).toContain("Refreshed 1 of 2 enabled endpoints");
+    expect(view).toContain("1 failed");
   });
 });

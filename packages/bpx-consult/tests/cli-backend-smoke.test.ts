@@ -59,6 +59,8 @@ describe("CLI backend — engineered branches", () => {
 			// A shell child, not node: the point under test is cleanup after the
 			// timeout, and a ~50-150ms node cold start raced the 250ms budget —
 			// the child was sometimes killed before it could record its pid.
+			// Trap first, then publish the pid: the pid file existing means the
+			// child was already ignoring SIGTERM when the timeout fired.
 			writeFileSync(binary, `#!/bin/sh\ntrap '' TERM\necho $$ > "$1"\nwhile :; do sleep 1; done\n`);
 			chmodSync(binary, 0o755);
 			const result = await callCliAdvisor({ systemPrompt: "advisor", messages: baseMessages as never,
@@ -78,13 +80,17 @@ describe("CLI backend — engineered branches", () => {
 		try {
 			// Shell parent + shell descendant: node startup for two processes raced
 			// the 300ms budget and the pid file was sometimes never written. The
-			// descendant still ignores TERM, so only a group SIGKILL frees it.
+			// descendant publishes readiness only after installing its TERM trap,
+			// and the parent records pids (plus its own TERM handler) after that —
+			// so "descendant survived SIGTERM" cannot pass by luck.
 			const redirect = stdio === "inherit" ? "" : " </dev/null >/dev/null 2>&1";
-			writeFileSync(binary, `#!/bin/sh\nsh -c 'trap "" TERM; while :; do sleep 1; done'${redirect} &\nchild=$!\nprintf '{"parent":%d,"child":%d}' "$$" "$child" > "$1"\ntrap 'exit 0' TERM\nwhile :; do sleep 1; done\n`);
+			writeFileSync(binary, `#!/bin/sh\nready="$1.ready"\nsh -c 'trap "" TERM; : > "$1"; while :; do sleep 1; done' sh "$ready"${redirect} &\nchild=$!\nwhile [ ! -f "$ready" ]; do sleep 0.01; done\ntrap 'printf term > "$1.term"; exit 0' TERM\nprintf '{"parent":%d,"child":%d}' "$$" "$child" > "$1"\nwhile :; do sleep 1; done\n`);
 			chmodSync(binary, 0o755);
 			const result = await callCliAdvisor({ systemPrompt: "advisor", messages: baseMessages as never,
 				backend: { type: "cli", command: binary, args: [pidFile, stdio], timeoutMs: 800 }, signal: undefined });
 			expect(result.timedOut).toBe(true);
+			// The parent's TERM handler ran: the group SIGTERM landed before SIGKILL.
+			expect(readFileSync(`${pidFile}.term`, "utf8")).toBe("term");
 			const pids = JSON.parse(readFileSync(pidFile, "utf8")) as { parent: number; child: number };
 			for (const pid of Object.values(pids)) {
 				await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5_000, interval: 25 });

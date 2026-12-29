@@ -9,12 +9,11 @@ let serial = 0;
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 /** Create an isolated executable that speaks enough of Codex's JSONL protocol. */
-function fakeCodex(handler: string, prelude = ""): string {
+function fakeCodex(handler: string): string {
 	const file = join(dir, `codex-${++serial}`);
 	writeFileSync(file, `#!/usr/bin/env node
 const readline = require("node:readline");
 if (process.argv[2] !== "app-server" || process.argv[3] !== "--stdio") process.exit(3);
-${prelude}
 const reply = (id, result) => process.stdout.write(JSON.stringify({ id, result }) + "\\n");
 const fail = (id, message) => process.stdout.write(JSON.stringify({ id, error: { message } }) + "\\n");
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
@@ -75,25 +74,42 @@ describe("Codex app-server model discovery", () => {
 
 	it("aborts a stalled server and cleans up only its spawned process", async () => {
 		const pidFile = join(dir, "stalled.pid");
-		// Record the pid before the handshake, and abort once it is on disk: a
-		// fixed 250ms abort raced node's cold start, so the pid file was
-		// sometimes never written and the cleanup assertion could not run.
-		const executable = fakeCodex(
-			`if (msg.method === "model/list") return; // stall the handshake`,
-			`require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
-		);
+		// The pid is written from the model/list handler, exactly where the abort
+		// must land: writing it at startup would let the abort fire before the
+		// handshake and stop proving anything about mid-request cleanup.
+		const executable = fakeCodex(`if (msg.method === "model/list") require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`);
 		const controller = new AbortController();
 		let pid: number | undefined;
+		const pending = listCodexModels(dir, controller.signal, executable);
+		// Handle the rejection from the start: an early spawn or protocol failure
+		// must not surface as an unhandled rejection while we wait for the marker.
+		const settled = pending.then(
+			(value) => ({ ok: true as const, value }),
+			(error: unknown) => ({ ok: false as const, error }),
+		);
 		try {
-			const pending = listCodexModels(dir, controller.signal, executable);
-			await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 10_000, interval: 20 });
-			pid = Number(readFileSync(pidFile, "utf8"));
+			await vi.waitFor(() => expect(readPid(pidFile)).toBeGreaterThan(1), { timeout: 20_000, interval: 20 });
+			pid = readPid(pidFile);
 			controller.abort();
-			await expect(pending).rejects.toThrow();
+			const outcome = await settled;
+			expect(outcome.ok).toBe(false);
+			if (!outcome.ok) expect(String(outcome.error)).toMatch(/abort/i);
 			await vi.waitFor(() => expect(() => process.kill(pid!, 0)).toThrow(), { timeout: 5_000, interval: 25 });
 		} finally {
 			controller.abort();
-			if (pid !== undefined) { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
+			await settled;
+			// Never signal an unvalidated pid: 0 would address our own process group.
+			if (pid !== undefined && pid > 1) {
+				try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+			}
 		}
-	});
+	}, 30_000);
 });
+
+/** Read a pid written by a child; NaN until the file holds a complete number. */
+function readPid(file: string): number {
+	if (!existsSync(file)) return Number.NaN;
+	const raw = readFileSync(file, "utf8").trim();
+	if (!/^\d+$/.test(raw)) return Number.NaN;
+	return Number(raw);
+}
