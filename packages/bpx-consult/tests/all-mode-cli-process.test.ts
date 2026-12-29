@@ -20,15 +20,13 @@ describe("real CLI subprocess dispatch through every mode", () => {
 		dir = mkdtempSync(join(tmpdir(), "bpx-consult-modes-"));
 		const executable = join(dir, "reply");
 		const log = join(dir, "calls.txt");
-		writeFileSync(executable, `#!/usr/bin/env node
-const fs = require("node:fs");
-let input = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", chunk => { input += chunk; });
-process.stdin.on("end", () => {
-  fs.appendFileSync(process.argv[3], process.argv[2] + "|" + input.slice(0, 40).replace(/\\n/g, " ") + "\\n");
-  process.stdout.write(process.argv[2]);
-});
+		// A shell fixture, not node: this test dispatches eight sequential
+		// subprocesses, and eight node cold starts ran past the 5s default test
+		// timeout whenever the rest of the suite loaded the machine.
+		writeFileSync(executable, `#!/bin/sh
+input=$(cat)
+printf '%s|%s\n' "$1" "$(printf '%s' "$input" | head -c 40 | tr '\n' ' ')" >> "$2"
+printf '%s' "$1"
 `);
 		chmodSync(executable, 0o755);
 		const backend = (seat: string) => ({ type: "cli" as const, command: executable, args: [seat, log], contextWindow: 20000 });
@@ -65,5 +63,5 @@ process.stdin.on("end", () => {
 			"solo", "gut", "architect", "critic", "synth", "architect", "critic", "synth",
 		]);
 		expect(find).not.toHaveBeenCalled();
-	});
+	}, 30_000);
 });

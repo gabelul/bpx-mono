@@ -229,8 +229,9 @@ describe("lease-mode scheduler transport", () => {
 		const busy = await lease.reportBusy("429 Your stream is busy with another request.");
 		expect(busy.retried).toBe(true);
 		expect(busy.retries).toBe(1);
-		const statusWhileWaiting = await runtime.getStatus();
-		expect(statusWhileWaiting?.groups[0]?.waitingCount).toBe(1);
+		// The retry re-queues asynchronously: a single immediate status read
+		// raced the scheduler under load. Wait for the observable state.
+		await waitFor(async () => (await runtime.getStatus())?.groups[0]?.waitingCount === 1, 3000, "retry waiting in the queue");
 		const grant = await lease.waitForGrant(3000);
 		expect(grant.leaseId).toBe(leaseId);
 		expect(grant.retries).toBe(1);

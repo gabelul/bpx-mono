@@ -56,10 +56,13 @@ describe("CLI backend — engineered branches", () => {
 		const binary = join(dir, "ignore-term");
 		const pidFile = join(dir, "pid");
 		try {
-			writeFileSync(binary, `#!/usr/bin/env node\nrequire('fs').writeFileSync(process.argv[2], String(process.pid));\nprocess.on('SIGTERM', () => {});\nprocess.stdin.resume();\nsetInterval(() => {}, 1000);\n`);
+			// A shell child, not node: the point under test is cleanup after the
+			// timeout, and a ~50-150ms node cold start raced the 250ms budget —
+			// the child was sometimes killed before it could record its pid.
+			writeFileSync(binary, `#!/bin/sh\ntrap '' TERM\necho $$ > "$1"\nwhile :; do sleep 1; done\n`);
 			chmodSync(binary, 0o755);
 			const result = await callCliAdvisor({ systemPrompt: "advisor", messages: baseMessages as never,
-				backend: { type: "cli", command: binary, args: [pidFile], timeoutMs: 250 }, signal: undefined });
+				backend: { type: "cli", command: binary, args: [pidFile], timeoutMs: 800 }, signal: undefined });
 			expect(result.timedOut).toBe(true);
 			expect(existsSync(pidFile)).toBe(true);
 			expect(() => process.kill(Number(readFileSync(pidFile, "utf8")), 0)).toThrow();
@@ -73,14 +76,18 @@ describe("CLI backend — engineered branches", () => {
 		const binary = join(dir, "parent");
 		const pidFile = join(dir, "pids");
 		try {
-			writeFileSync(binary, `#!/usr/bin/env node\nconst fs = require('fs');\nconst child = require('child_process').spawn(process.execPath, ['-e', "process.on('SIGTERM',()=>{}); setInterval(()=>{},1000)"], { stdio: process.argv[3] });\nfs.writeFileSync(process.argv[2], JSON.stringify({ parent: process.pid, child: child.pid }));\nprocess.on('SIGTERM', () => process.exit(0));\nprocess.stdin.resume();\n`);
+			// Shell parent + shell descendant: node startup for two processes raced
+			// the 300ms budget and the pid file was sometimes never written. The
+			// descendant still ignores TERM, so only a group SIGKILL frees it.
+			const redirect = stdio === "inherit" ? "" : " </dev/null >/dev/null 2>&1";
+			writeFileSync(binary, `#!/bin/sh\nsh -c 'trap "" TERM; while :; do sleep 1; done'${redirect} &\nchild=$!\nprintf '{"parent":%d,"child":%d}' "$$" "$child" > "$1"\ntrap 'exit 0' TERM\nwhile :; do sleep 1; done\n`);
 			chmodSync(binary, 0o755);
 			const result = await callCliAdvisor({ systemPrompt: "advisor", messages: baseMessages as never,
-				backend: { type: "cli", command: binary, args: [pidFile, stdio], timeoutMs: 300 }, signal: undefined });
+				backend: { type: "cli", command: binary, args: [pidFile, stdio], timeoutMs: 800 }, signal: undefined });
 			expect(result.timedOut).toBe(true);
 			const pids = JSON.parse(readFileSync(pidFile, "utf8")) as { parent: number; child: number };
 			for (const pid of Object.values(pids)) {
-				await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 2_000, interval: 25 });
+				await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5_000, interval: 25 });
 			}
 		} finally {
 			rmSync(dir, { recursive: true, force: true });

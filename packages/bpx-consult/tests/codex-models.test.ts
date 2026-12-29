@@ -1,7 +1,7 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { listCodexModels } from "../src/codex-models.js";
 
 const dir = mkdtempSync(join(tmpdir(), "bpx-codex-models-"));
@@ -9,11 +9,12 @@ let serial = 0;
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 /** Create an isolated executable that speaks enough of Codex's JSONL protocol. */
-function fakeCodex(handler: string): string {
+function fakeCodex(handler: string, prelude = ""): string {
 	const file = join(dir, `codex-${++serial}`);
 	writeFileSync(file, `#!/usr/bin/env node
 const readline = require("node:readline");
 if (process.argv[2] !== "app-server" || process.argv[3] !== "--stdio") process.exit(3);
+${prelude}
 const reply = (id, result) => process.stdout.write(JSON.stringify({ id, result }) + "\\n");
 const fail = (id, message) => process.stdout.write(JSON.stringify({ id, error: { message } }) + "\\n");
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
@@ -74,13 +75,25 @@ describe("Codex app-server model discovery", () => {
 
 	it("aborts a stalled server and cleans up only its spawned process", async () => {
 		const pidFile = join(dir, "stalled.pid");
-		const executable = fakeCodex(`if (msg.method === "model/list") require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`);
+		// Record the pid before the handshake, and abort once it is on disk: a
+		// fixed 250ms abort raced node's cold start, so the pid file was
+		// sometimes never written and the cleanup assertion could not run.
+		const executable = fakeCodex(
+			`if (msg.method === "model/list") return; // stall the handshake`,
+			`require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+		);
 		const controller = new AbortController();
-		const timer = setTimeout(() => controller.abort(), 250);
+		let pid: number | undefined;
 		try {
-			await expect(listCodexModels(dir, controller.signal, executable)).rejects.toThrow();
-			const pid = Number(readFileSync(pidFile, "utf8"));
-			expect(() => process.kill(pid, 0)).toThrow();
-		} finally { clearTimeout(timer); }
+			const pending = listCodexModels(dir, controller.signal, executable);
+			await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 10_000, interval: 20 });
+			pid = Number(readFileSync(pidFile, "utf8"));
+			controller.abort();
+			await expect(pending).rejects.toThrow();
+			await vi.waitFor(() => expect(() => process.kill(pid!, 0)).toThrow(), { timeout: 5_000, interval: 25 });
+		} finally {
+			controller.abort();
+			if (pid !== undefined) { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
+		}
 	});
 });

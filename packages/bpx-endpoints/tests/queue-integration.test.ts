@@ -230,17 +230,30 @@ describe("cross-process queue integration", () => {
 	}, 20_000);
 
 	it("5. multiple models on one endpoint share the slot and report model metadata", async () => {
-		const upstream = await mockUpstream({ delayMs: 180 });
+		// Gate the first request: a fixed 180ms delay raced the queueing of the
+		// second model (status reads are IPC round-trips), so the slot sometimes
+		// freed before anything waited.
+		let releaseActive: () => void = () => undefined;
+		const activeGate = new Promise<void>((resolve) => {
+			releaseActive = resolve;
+		});
+		const upstream = await mockUpstream({
+			handler: async (ctx) => {
+				await activeGate;
+				ctx.sendJson(200, { choices: [{ message: { content: "ok" } }] });
+			},
+		});
 		const agentDir = freshAgentDir();
 		const runtime = createRuntime(agentDir, [route("baudwell", upstream.baseUrl)]);
 		const first = requestThrough(runtime, `${upstream.baseUrl}/chat/completions`, { model: "model-a" });
 		await waitFor(() => upstream.stats.totalRequests === 1, 3000, "first upstream request");
 		const second = requestThrough(runtime, `${upstream.baseUrl}/chat/completions`, { model: "model-b" });
-		await waitFor(async () => (await runtime.getStatus())?.totals.waiting === 1, 3000, "queued second model");
+		await waitFor(async () => (await runtime.getStatus())?.totals.waiting === 1, 15_000, "queued second model");
 		const status = await runtime.getStatus();
 		const group = status?.groups[0];
 		expect(group?.active[0]?.model).toBe("model-a");
 		expect(group?.waiting[0]?.model).toBe("model-b");
+		releaseActive(); // nothing else can finish the first request
 		const results = await Promise.all([first, second]);
 		expect(results.map((result) => result.status)).toEqual([200, 200]);
 		expect(upstream.stats.requests.map((record) => (record.bodyText ? JSON.parse(record.bodyText).model : undefined))).toEqual(["model-a", "model-b"]);
