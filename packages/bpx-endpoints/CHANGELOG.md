@@ -5,14 +5,14 @@
 
 ### Bug Fixes
 
-* address advisor review on reasoning promotion, refresh truth, prompts ([192070a](https://github.com/gabelul/bpx-mono/commit/192070a750998ddcea806296052a315302421b43))
+* make live evidence the weakest voice on reasoning ([016fe6c](https://github.com/gabelul/bpx-mono/commit/016fe6cd8af6eead45eee525b5cdf662efb1ee20))
 
 ## [0.10.8](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.7...bpx-endpoints-v0.10.8) (2026-12-29)
 
 
 ### Bug Fixes
 
-* **endpoints:** show refresh outcome in the panel; deflake queue test 6 ([400d3e8](https://github.com/gabelul/bpx-mono/commit/400d3e8ea070b3270692162bb86273c9e96ecc6d))
+* **endpoints:** report the real refresh result, and stop the queue test racing a fixed delay ([400d3e8](https://github.com/gabelul/bpx-mono/commit/400d3e8ea070b3270692162bb86273c9e96ecc6d))
 
 ## [0.10.7](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.6...bpx-endpoints-v0.10.7) (2026-12-29)
 
