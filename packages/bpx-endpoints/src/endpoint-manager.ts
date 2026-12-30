@@ -2521,7 +2521,7 @@ export class EndpointManagerSessionOverlay implements Component, Focusable {
     const title = `Automatic Retry · ${this.draft.originalId ?? this.draft.id}`;
     const lines = [
       this.formTitleLine(title, width),
-      padLine(t.muted("Same-provider retries for connection resets, timeouts and 5xx before output."), width),
+      padLine(t.muted("Same-provider retries before output for connection resets, timeouts, 5xx, transient 429 rate limits, capacity busy and interrupted responses."), width),
       padLine("", width),
     ];
     this.retrySelected = clampIndex(this.retrySelected, RETRY_FIELDS.length);
@@ -3309,8 +3309,8 @@ function queueFieldDescription(field: QueueField): string {
     queueTimeoutMs: "Maximum total local wait across retries before returning a timeout without forwarding. Default 600000 (10m).",
     strategy: "Scheduling strategy. FIFO serves arrivals in order; round-robin gives each session or client PID a turn while keeping FIFO inside each lane.",
     concurrencyGroup: "Endpoints sharing this name share one active-request budget. Blank uses the endpoint ID. Never put an API key here.",
-    retryOnBusy: "Retry transient 429 concurrency/rate-limit responses and pre-output connection failures with bounded attempts and jitter. Quota/billing/auth errors are never retried.",
-    maxRetries: "Maximum 429 retries per request. 0 disables automatic requeueing.",
+    retryOnBusy: "Retry pre-output failures with bounded attempts and jitter: transient 429 rate limits, capacity busy and interrupted-stream errors inside 200 SSE responses, and connection failures. Quota/billing/auth errors are never retried.",
+    maxRetries: "Maximum retries per request (HTTP 429 and pre-output in-stream capacity or interrupted-stream errors). 0 disables automatic retrying.",
     retryDelayMs: "Base retry delay for exponential backoff. Provider Retry-After headers win when present.",
     coordinator: "Remote coordinator-owned proxy for cross-machine concurrency limits. Default is the local scheduler. Enter to edit.",
   };
@@ -3372,7 +3372,7 @@ function retryFieldLabel(field: RetryField): string {
 
 function retryFieldDescription(field: RetryField): string {
   const descriptions: Record<RetryField, string> = {
-    enabled: "Retry transient pre-output provider failures on the same endpoint. Queue-enabled profiles keep the scheduler's 429 retry budget.",
+    enabled: "Retry transient pre-output provider failures on the same endpoint, including 429 rate limits, capacity busy and interrupted responses. Queue-enabled profiles keep the scheduler's retry budget plus the queued in-stream retry budget.",
     maxRetries: "Same-provider retries after the first failed attempt. 0 disables retrying; maximum 10.",
     baseDelayMs: "First backoff delay in milliseconds, doubled per retry with slight jitter. 0-60000.",
   };
@@ -3525,7 +3525,7 @@ function fieldDescription(field: FormField): string {
     headers: "JSON object. Values may use literal, $ENV, or !command syntax.",
     queue: "Optional cross-process concurrency limit and request queue. Enter to edit.",
     limits: "Request-body byte cap, warning thresholds and byte-aware auto-compaction. Enter to edit.",
-    retry: "Same-provider retries for connection resets, timeouts and 5xx before output. Queue-enabled endpoints use the scheduler's 429 retry policy instead.",
+    retry: "Same-provider retries before output for connection resets, timeouts, 5xx, transient 429 rate limits, capacity busy and interrupted responses. Queue-enabled endpoints use the scheduler's retry policy plus the queued in-stream retry budget instead.",
     fallback: "Ordered cross-provider fallback targets used only before any output starts. Enter to edit.",
     enabled: "Disabled profiles remain configured but are not registered.",
   };
