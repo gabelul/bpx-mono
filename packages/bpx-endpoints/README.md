@@ -145,7 +145,7 @@ Queue size, timeout budgets, cancellation and capacity accounting are identical 
 
 ### 429 and connection-failure handling
 
-The daemon inspects non-2xx `429` responses before forwarding them and classifies them: concurrent stream/agent-slot exhaustion (`stream is busy`, `too many concurrent`, `every agent ... is busy`), rate limits, tokens/requests per minute, quota, billing and auth failures. Proxy mode only classifies HTTP `429` responses; a provider busy error embedded inside an HTTP `200` SSE stream is forwarded as stream content rather than replayed by the proxy.
+The daemon inspects non-2xx `429` responses before forwarding them and classifies them: concurrent stream/agent-slot exhaustion (`stream is busy`, `too many concurrent`, `every agent ... is busy`), rate limits, tokens/requests per minute, quota, billing and auth failures. Proxy mode only classifies HTTP `429` responses; a provider capacity busy error embedded inside an HTTP `200` SSE stream is never seen by the daemon and is retried by the queued stream wrapper instead (see below).
 
 It also retries pre-header upstream connection failures — resets, refused connections, connection timeouts, broken pipes, temporary DNS failures and socket hangups (`ECONNRESET`, `ECONNREFUSED`, `ETIMEDOUT`, `EPIPE`, `EAI_AGAIN`, `ENOTFOUND`) — instead of immediately returning the `502 ... upstream connection failed` body.
 
@@ -155,9 +155,11 @@ It also retries pre-header upstream connection failures — resets, refused conn
 - If retries are exhausted or the error looks permanent (monthly/daily quota, billing, insufficient credits, invalid key), the original 429 response is forwarded unchanged. Quota and billing failures are never hidden behind the queue. Exhausted connection retries keep the existing sanitized `502 upstream_error` response. Aborts, certificate failures, malformed URLs and permanent provider errors are not retried.
 - Retries only happen before any response bytes reach the client (and, for connection failures, before an upstream response starts). Once streaming content or headers have started it is never automatically replayed.
 - Lease mode reports pre-output stream errors to the daemon; the same classification/requeue/cooldown policy applies using the error text, including `Connection error` / `ECONNRESET` wording, and quota/billing/auth wording still passes through. Errors marked aborted are not retried.
+- Proxy mode retries capacity busy error frames that arrive inside an HTTP `200` `text/event-stream` response before any content event. The retry happens in the queued stream wrapper at the adapter boundary, using the same `retryOnBusy`, `maxRetries` and `retryDelayMs` profile budget. It only fires for concurrency/capacity wording (for example `every agent ... is busy` or `stream is busy`), starts a fresh queued request that re-enters the queue normally, does not add a group cooldown and does not increment `stats.retried`. HTTP status errors the daemon already retried, quota/billing/auth frames, generic transport errors and streams that already forwarded text or a tool call pass through untouched.
+- The scheduler and the in-stream wrapper keep independent attempt counts: a stream-level retry re-enters the queue and gets its own scheduler retry budget, so in the worst case one provider request can spend both budgets (scheduler retries inside each stream attempt, then the stream retry budget). Nothing retries forever; aborts stop both loops immediately.
 - The coordinator proxy retries the same pre-header connection failures under its route's policy.
 - Adapter/SDK retries are explicitly disabled (`maxRetries: 0`) for queued providers so the scheduler's attempt count is the real upstream count; Pi's own agent-level auto-retry still applies after a forwarded error, bounded by Pi's settings.
-- Same-provider retry (below) is skipped for queue-enabled profiles so the scheduler remains the only retry owner there.
+- Same-provider retry (below) is skipped for queue-enabled profiles so the scheduler remains the primary retry owner there; the narrower in-stream capacity busy retry above is the only queued exception, because the daemon cannot inspect a `200` SSE body.
 - This retries an interrupted request before output; it does not resume a partially generated response. Even before response headers, the upstream may already have processed the POST, so exactly-once billing or execution is not guaranteed.
 
 ### Supported transports
@@ -209,6 +211,7 @@ Unqueued managed endpoints retry pre-output transport failures on the same provi
 - Caller cancellation aborts the in-flight attempt and any backoff sleep. Adapter retries stay at `maxRetries: 0` while this wrapper runs, so its attempt count is the real provider-attempt count.
 - Pi's own agent-level auto-retry still applies after a forwarded final error, bounded by Pi's `retry` settings (default 3 tries with a 2s base delay). Our transport retries sit inside one Pi attempt, so the worst-case request count is their product; a prolonged outage still surfaces an error rather than retrying forever.
 - Stream handlers register through one API-wide dispatcher keyed by `model.provider`; endpoints sharing an API keep their own retry/limit/fallback wrappers, and non-managed providers on that API fall through to the built-in adapter.
+- Queue-enabled profiles do not use this wrapper; they get the narrower in-stream capacity busy retry at the queued adapter boundary under the queue retry budget (see 429 and connection-failure handling above).
 
 ### Cross-provider fallback
 

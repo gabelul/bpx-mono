@@ -25,8 +25,11 @@ import {
 	openAIResponsesApi,
 } from "@earendil-works/pi-ai/compat";
 import { effectiveEndpointQueueConfig, isQueueTransportSupported, queuePolicyFromConfig, queueTransportDiagnostic, queueTransportMode, resolveEndpointQueueConfig } from "./queue-config.js";
+import { isCancellationMessage } from "./provider-errors.js";
 import { profileRequestLimitBytes } from "./request-limits.js";
 import { resolveApiKey, resolveProfileBaseUrl } from "./refresh.js";
+import { createRetryingStreamSimple } from "./retry.js";
+import { classifyRateLimit } from "./scheduler/errors.js";
 import { runWithQueuedFetch } from "./queue-fetch-scope.js";
 import { LeaseError, SchedulerRuntime, makeRouteId, type ClientMetadata, type ClientRouteSpec, type LeaseConnection } from "./scheduler/client.js";
 import { CoordinatorRuntime } from "./coordinator/client.js";
@@ -236,7 +239,7 @@ export async function attachQueueToProvider(input: {
 			}
 		}
 		const effective = effectiveEndpointQueueConfig(profile);
-		const streamSimple = createQueuedStreamSimple(runtime, providerApi, effective.concurrencyGroup, effective.queueTimeoutMs);
+		const streamSimple = createQueuedStreamSimple(runtime, providerApi, effective.concurrencyGroup, effective.queueTimeoutMs, effective);
 		const config: LocalProviderConfig = { ...providerConfig, api: providerApi, streamSimple } as LocalProviderConfig;
 		registeredRuntimes.set(providerId, { runtime, diagnostics });
 		return { config, queued: true, diagnostics };
@@ -275,7 +278,7 @@ export async function attachQueueToProvider(input: {
 	const streamSimple =
 		queueTransportMode(built.providerApi) === "lease"
 			? createLeasedStreamSimple(runtime, built.providerApi, effective.concurrencyGroup, effective.queueTimeoutMs)
-			: createQueuedStreamSimple(runtime, built.providerApi, effective.concurrencyGroup, effective.queueTimeoutMs);
+			: createQueuedStreamSimple(runtime, built.providerApi, effective.concurrencyGroup, effective.queueTimeoutMs, effective);
 	const config: LocalProviderConfig = {
 		...providerConfig,
 		api: built.providerApi,
@@ -364,7 +367,7 @@ export async function createQueuedStreamSimpleForProfile(input: {
 		const existing = getQueueRuntimeForProvider(providerId);
 		const coordinatorRuntime = existing ?? (await createCoordinatorRuntimeForProfile({ profile: input.profile, providerId }));
 		await coordinatorRuntime.ensureReady();
-		return createQueuedStreamSimple(coordinatorRuntime, api, effective.concurrencyGroup, effective.queueTimeoutMs);
+		return createQueuedStreamSimple(coordinatorRuntime, api, effective.concurrencyGroup, effective.queueTimeoutMs, effective);
 	}
 	const existingRuntime = getQueueRuntimeForProvider(providerId);
 	let runtime: SchedulerRuntime;
@@ -390,7 +393,7 @@ export async function createQueuedStreamSimpleForProfile(input: {
 	if (queueTransportMode(api) === "lease") {
 		return createLeasedStreamSimple(runtime, api, effective.concurrencyGroup, effective.queueTimeoutMs);
 	}
-	return createQueuedStreamSimple(runtime, api, effective.concurrencyGroup, effective.queueTimeoutMs);
+	return createQueuedStreamSimple(runtime, api, effective.concurrencyGroup, effective.queueTimeoutMs, effective);
 }
 
 /** Direct adapter streamSimple for unqueued fallback targets; no scheduler wrapper. */
@@ -415,12 +418,35 @@ export function createDirectStreamSimple(
 	return undefined;
 }
 
+export interface QueuedStreamErrorRetryPolicy {
+	retryOnBusy: boolean;
+	maxRetries: number;
+	retryDelayMs: number;
+}
+
+function isEventStreamResponse(response: Response): boolean {
+	if (response.status !== 200) return false;
+	const contentType = response.headers?.get?.("content-type") ?? "";
+	return contentType.toLowerCase().includes("text/event-stream");
+}
+
+/**
+ * Busy errors delivered inside a 200 SSE stream never reach the daemon proxy,
+ * which only inspects HTTP statuses. Only concurrency/capacity wording is
+ * retried here: the scheduler already owns HTTP 429 and connection retries.
+ */
+function isRetryableInStreamBusyError(message: string, signal?: AbortSignal): boolean {
+	if (signal?.aborted || isCancellationMessage(message)) return false;
+	return classifyRateLimit(message).kind === "concurrency_busy";
+}
+
 /** Build the provider streamSimple hook that injects the scheduler fetch. */
 export function createQueuedStreamSimple(
 	runtime: QueueRuntimeLike,
 	providerApi: string,
 	concurrencyGroup: string,
 	queueTimeoutMs: number,
+	retryPolicy?: QueuedStreamErrorRetryPolicy,
 ): (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => AssistantMessageEventStream {
 	return (model, context, options) => {
 		const streams = streamsForApi(model.api ?? providerApi);
@@ -429,22 +455,46 @@ export function createQueuedStreamSimple(
 				`bpx-endpoints queue: transport ${model.api ?? providerApi} cannot be queued (group ${concurrencyGroup}). Disable the queue for this profile or switch to a supported API.`,
 			);
 		}
-		const queuedFetch = runtime.createFetch({ model: model.id });
-		// Pi forwards its HTTP/provider timeout (default 5 minutes) into the
-		// adapter, and the SDK starts that clock before local queue waiting. Extend
-		// the adapter timeout by the queue budget so a long local wait is governed
-		// by queueTimeoutMs instead of aborting as a premature client timeout.
-		const adapterOptions = { ...(options ?? {}), fetch: queuedFetch } as SimpleStreamOptions & { timeoutMs?: number; maxRetries?: number };
-		if (typeof adapterOptions.timeoutMs === "number" && adapterOptions.timeoutMs > 0) {
-			adapterOptions.timeoutMs = adapterOptions.timeoutMs + Math.max(0, queueTimeoutMs);
-		}
-		// The scheduler owns retry policy (429 and pre-output connection failures: requeue, cooldown, bounded attempts).
-		// Disable adapter/SDK retries so one failed request cannot multiply upstream
-		// attempts behind the scheduler's back.
-		adapterOptions.maxRetries = 0;
-		return runWithQueuedFetch(queuedFetch, () =>
-			streams.streamSimple(model, context as Parameters<typeof streams.streamSimple>[1], adapterOptions),
-		);
+		// Per-attempt marker: only SSE error frames on a 200 response are retried
+		// here, so an HTTP status error the scheduler already gave up on is not
+		// replayed again behind its back.
+		let attemptSawEventStream = false;
+		const runAttempt: Parameters<typeof createRetryingStreamSimple>[0]["stream"] = (attemptModel, attemptContext, attemptOptions) => {
+			attemptSawEventStream = false;
+			const baseFetch = runtime.createFetch({ model: attemptModel.id });
+			const queuedFetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+				const response = await baseFetch(input, init);
+				if (isEventStreamResponse(response)) attemptSawEventStream = true;
+				return response;
+			}) as typeof fetch;
+			// Pi forwards its HTTP/provider timeout (default 5 minutes) into the
+			// adapter, and the SDK starts that clock before local queue waiting. Extend
+			// the adapter timeout by the queue budget so a long local wait is governed
+			// by queueTimeoutMs instead of aborting as a premature client timeout.
+			const adapterOptions = { ...(attemptOptions ?? {}), fetch: queuedFetch } as SimpleStreamOptions & { timeoutMs?: number; maxRetries?: number };
+			if (typeof adapterOptions.timeoutMs === "number" && adapterOptions.timeoutMs > 0) {
+				adapterOptions.timeoutMs = adapterOptions.timeoutMs + Math.max(0, queueTimeoutMs);
+			}
+			// The scheduler owns retry policy (429 and pre-output connection failures: requeue, cooldown, bounded attempts).
+			// Disable adapter/SDK retries so one failed request cannot multiply upstream
+			// attempts behind the scheduler's back.
+			adapterOptions.maxRetries = 0;
+			return runWithQueuedFetch(queuedFetch, () =>
+				streams.streamSimple(attemptModel, attemptContext as Parameters<typeof streams.streamSimple>[1], adapterOptions),
+			);
+		};
+		const maxRetries = retryPolicy?.retryOnBusy ? Math.max(0, Math.floor(retryPolicy.maxRetries)) : 0;
+		if (maxRetries <= 0) return runAttempt(model, context, options) as AssistantMessageEventStream;
+		// Same retry budget as the scheduler's HTTP 429 handling, applied at the
+		// adapter boundary: a retry starts a fresh queued request and re-enters the
+		// queue normally (no daemon cooldown, no scheduler retry counter).
+		return createRetryingStreamSimple({
+			stream: runAttempt,
+			label: `queue:${concurrencyGroup}`,
+			maxRetries,
+			baseDelayMs: retryPolicy?.retryDelayMs ?? 5_000,
+			isRetryable: (message, signal) => attemptSawEventStream && isRetryableInStreamBusyError(message, signal),
+		})(model, context, options) as AssistantMessageEventStream;
 	};
 }
 

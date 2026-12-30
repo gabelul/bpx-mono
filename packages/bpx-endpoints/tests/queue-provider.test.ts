@@ -224,6 +224,154 @@ describe("queued provider streamSimple integration", () => {
 		expect(quotaUpstream.stats.totalRequests).toBe(1);
 	}, 20_000);
 
+	const OPEN_SCALE_BUSY =
+		"Every agent your Lite plan runs at once is busy, extra agent slots included. Retry shortly, or run more at once on a bigger plan: https://app.openscale.so/app/unlimited";
+
+	function sseErrorFrame(message: string): string {
+		return `data: ${JSON.stringify({ error: { message } })}\n\n`;
+	}
+
+	async function attachQueued(opts: {
+		profileId: string;
+		upstream: MockUpstream;
+		agentDir: string;
+		retryOnBusy?: boolean;
+		maxRetries: number;
+		retryDelayMs: number;
+	}) {
+		const profile = profileFor(opts.profileId, opts.upstream.baseUrl, "openai-completions", 1);
+		profile.queue!.retryOnBusy = opts.retryOnBusy ?? true;
+		profile.queue!.maxRetries = opts.maxRetries;
+		profile.queue!.retryDelayMs = opts.retryDelayMs;
+		const attached = await attachQueueToProvider({
+			providerId: opts.profileId,
+			profile,
+			providerConfig: providerFor(opts.upstream.baseUrl, "openai-completions"),
+			paths: getSchedulerPaths(opts.agentDir),
+		});
+		return (attached.config as ProviderConfig & {
+			streamSimple?: (model: Model<Api>, context: never, options?: SimpleStreamOptions) => AsyncIterable<AssistantMessageEvent>;
+		}).streamSimple!;
+	}
+
+	async function collectQueuedStream(
+		streamSimple: (model: Model<Api>, context: never, options?: SimpleStreamOptions) => AsyncIterable<AssistantMessageEvent>,
+		baseUrl: string,
+		signal?: AbortSignal,
+	) {
+		const events: string[] = [];
+		let text = "";
+		let error: string | undefined;
+		for await (const event of streamSimple(modelFor("openai-completions", baseUrl), context as never, {
+			apiKey: "sk-test-key",
+			...(signal ? { signal } : {}),
+		} as SimpleStreamOptions)) {
+			events.push(event.type);
+			if (event.type === "text_delta") text += event.delta;
+			if (event.type === "error") error = event.error.errorMessage;
+		}
+		return { events, text, error };
+	}
+
+	it("retries an OpenScale capacity error frame inside a 200 SSE stream and re-enters the queue", async () => {
+		let calls = 0;
+		const upstream = await startMockUpstream({
+			handler: async (ctx) => {
+				calls += 1;
+				if (calls === 1) await ctx.streamChunks([sseErrorFrame(OPEN_SCALE_BUSY)], 0, { "content-type": "text/event-stream" });
+				else await ctx.streamChunks(openAiSseChunks(), 0, { "content-type": "text/event-stream" });
+			},
+		});
+		mocks.push(upstream);
+		const agentDir = tempDir();
+		const streamSimple = await attachQueued({ profileId: "openscale-sse-busy", upstream, agentDir, maxRetries: 1, retryDelayMs: 20 });
+		const result = await collectQueuedStream(streamSimple, upstream.baseUrl);
+		expect(result.error).toBeUndefined();
+		expect(result.text).toBe("Hello world");
+		expect(result.events.filter((type) => type === "start")).toHaveLength(1);
+		expect(result.events.filter((type) => type === "done")).toHaveLength(1);
+		expect(upstream.stats.totalRequests).toBe(2);
+	}, 20_000);
+
+	it("exhausts the queue retry budget on repeated in-stream busy frames and surfaces the busy error", async () => {
+		const upstream = await startMockUpstream({
+			handler: async (ctx) => {
+				await ctx.streamChunks([sseErrorFrame(OPEN_SCALE_BUSY)], 0, { "content-type": "text/event-stream" });
+			},
+		});
+		mocks.push(upstream);
+		const agentDir = tempDir();
+		const streamSimple = await attachQueued({ profileId: "openscale-sse-exhausted", upstream, agentDir, maxRetries: 1, retryDelayMs: 20 });
+		const result = await collectQueuedStream(streamSimple, upstream.baseUrl);
+		expect(result.error).toBe(OPEN_SCALE_BUSY);
+		expect(upstream.stats.totalRequests).toBe(2);
+	}, 20_000);
+
+	it("never replays an in-stream busy error after response content was forwarded", async () => {
+		const upstream = await startMockUpstream({
+			handler: async (ctx) => {
+				const partial = `data: ${JSON.stringify({
+					id: "chatcmpl-1",
+					object: "chat.completion.chunk",
+					created: 1,
+					model: "test-model",
+					choices: [{ index: 0, delta: { role: "assistant", content: "Partial" }, finish_reason: null }],
+				})}\n\n`;
+				await ctx.streamChunks([partial, sseErrorFrame(OPEN_SCALE_BUSY)], 0, { "content-type": "text/event-stream" });
+			},
+		});
+		mocks.push(upstream);
+		const agentDir = tempDir();
+		const streamSimple = await attachQueued({ profileId: "openscale-sse-partial", upstream, agentDir, maxRetries: 3, retryDelayMs: 20 });
+		const result = await collectQueuedStream(streamSimple, upstream.baseUrl);
+		expect(result.text).toBe("Partial");
+		expect(result.error).toBe(OPEN_SCALE_BUSY);
+		expect(upstream.stats.totalRequests).toBe(1);
+	}, 20_000);
+
+	it("does not retry in-stream quota or auth errors and leaves retries off when retryOnBusy is disabled", async () => {
+		for (const message of ["Monthly quota exceeded", "Invalid API key"]) {
+			const upstream = await startMockUpstream({
+				handler: async (ctx) => {
+					await ctx.streamChunks([sseErrorFrame(message)], 0, { "content-type": "text/event-stream" });
+				},
+			});
+			mocks.push(upstream);
+			const agentDir = tempDir();
+			const streamSimple = await attachQueued({ profileId: `openscale-sse-permanent-${mocks.length}`, upstream, agentDir, maxRetries: 2, retryDelayMs: 20 });
+			const result = await collectQueuedStream(streamSimple, upstream.baseUrl);
+			expect(result.error).toBe(message);
+			expect(upstream.stats.totalRequests).toBe(1);
+		}
+
+		const busyUpstream = await startMockUpstream({
+			handler: async (ctx) => {
+				await ctx.streamChunks([sseErrorFrame(OPEN_SCALE_BUSY)], 0, { "content-type": "text/event-stream" });
+			},
+		});
+		mocks.push(busyUpstream);
+		const agentDir = tempDir();
+		const streamSimple = await attachQueued({ profileId: "openscale-sse-disabled", upstream: busyUpstream, agentDir, retryOnBusy: false, maxRetries: 2, retryDelayMs: 20 });
+		const result = await collectQueuedStream(streamSimple, busyUpstream.baseUrl);
+		expect(result.error).toBe(OPEN_SCALE_BUSY);
+		expect(busyUpstream.stats.totalRequests).toBe(1);
+	}, 20_000);
+
+	it("stops an in-stream busy retry during backoff when the request is aborted", async () => {
+		const upstream = await startMockUpstream({
+			handler: async (ctx) => {
+				await ctx.streamChunks([sseErrorFrame(OPEN_SCALE_BUSY)], 0, { "content-type": "text/event-stream" });
+			},
+		});
+		mocks.push(upstream);
+		const agentDir = tempDir();
+		const streamSimple = await attachQueued({ profileId: "openscale-sse-abort", upstream, agentDir, maxRetries: 3, retryDelayMs: 5_000 });
+		const controller = new AbortController();
+		setTimeout(() => controller.abort(), 150);
+		await collectQueuedStream(streamSimple, upstream.baseUrl, controller.signal);
+		expect(upstream.stats.totalRequests).toBe(1);
+	}, 20_000);
+
 	it("re-attaching the provider config while a queued stream is active keeps one daemon and one slot, and disabling restores the legacy config", async () => {
 		const upstream = await startMockUpstream({
 			handler: async (ctx) => {

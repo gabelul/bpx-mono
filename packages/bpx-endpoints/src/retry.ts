@@ -34,6 +34,12 @@ export interface CreateRetryingStreamInput {
 	onRetry?: (event: RetryEvent) => void;
 	/** Test hook; defaults to an abort-aware timer. */
 	sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+	/**
+	 * Whether a pre-output failure is retryable on this stream. Defaults to
+	 * isRetryableProviderFailure. Queued profiles narrow it to errors the
+	 * scheduler cannot see so the two retry owners don't amplify each other.
+	 */
+	isRetryable?: (message: string, signal?: AbortSignal) => boolean;
 }
 
 export function createRetryingStreamSimple(input: CreateRetryingStreamInput): StreamFn {
@@ -58,6 +64,7 @@ async function pumpRetry(input: ResolvedRetryInput & {
 	outer: AssistantMessageEventStream;
 }): Promise<void> {
 	const { stream, label, maxRetries, baseDelayMs, onRetry, model, context, outer } = input;
+	const canRetry = input.isRetryable ?? isRetryableProviderFailure;
 	const sleep = input.sleep ?? abortableSleep;
 	const signal = input.options?.signal;
 	let terminalPushed = false;
@@ -87,7 +94,7 @@ async function pumpRetry(input: ResolvedRetryInput & {
 					pushAllowedWake();
 					return;
 				}
-				const retry = isRetryableProviderFailure(message, signal);
+				const retry = canRetry(message, signal);
 				if (retry && attempt < maxRetries) {
 					const delayMs = retryDelayMs(baseDelayMs, attempt);
 					onRetry?.({ attempt: attempt + 1, maxRetries, delayMs, error: message });
@@ -157,7 +164,7 @@ async function pumpRetry(input: ResolvedRetryInput & {
 				return;
 			}
 			const aborted = sourceError?.reason === "aborted" || sourceError?.error?.stopReason === "aborted";
-			const retry = !aborted && isRetryableProviderFailure(message, signal);
+			const retry = !aborted && canRetry(message, signal);
 			if (retry && attempt < maxRetries) {
 				const delayMs = retryDelayMs(baseDelayMs, attempt);
 				onRetry?.({ attempt: attempt + 1, maxRetries, delayMs, error: message });
