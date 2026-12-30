@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.12](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.11...bpx-endpoints-v0.10.12) (2026-12-30)
+
+
+### Bug Fixes
+
+* retry interrupted-stream responses ([4941373](https://github.com/gabelul/bpx-mono/commit/49413731f6706ca2a2eaa81a200252bd1bf4e5c8))
+
 ## [0.10.11](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.10...bpx-endpoints-v0.10.11) (2026-12-30)
 
 
