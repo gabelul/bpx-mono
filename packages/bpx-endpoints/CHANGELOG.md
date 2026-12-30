@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.13](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.12...bpx-endpoints-v0.10.13) (2026-12-30)
+
+
+### Bug Fixes
+
+* **endpoints:** describe retry coverage in the manager UI ([d9244cc](https://github.com/gabelul/bpx-mono/commit/d9244cc3a49bfb9ca22f19350fcc89f51d26a42d))
+
 ## [0.10.12](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.11...bpx-endpoints-v0.10.12) (2026-12-30)
 
 
