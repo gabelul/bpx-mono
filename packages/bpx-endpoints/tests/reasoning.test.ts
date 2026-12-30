@@ -257,6 +257,31 @@ describe("probeReasoningEfforts", () => {
     expect(result.timedOut).toEqual(["medium"]);
   });
 
+  it("keeps accepted evidence when one value aborts with a plain 'operation was aborted' AbortError", async () => {
+    const fetcher = async (_url: string, init?: RequestInit): Promise<Response> => {
+      const body = JSON.parse(String(init?.body)) as { reasoning_effort?: string };
+      if (body.reasoning_effort === "none") throw new DOMException("The operation was aborted.", "AbortError");
+      return jsonResponse({ ok: true });
+    };
+    const result = await probeReasoningEfforts({ profile: profile(), modelId: "glm-5.3", fetcher, values: ["none", "low", "medium", "high", "xhigh", "max"] });
+    expect(result.error).toBeUndefined();
+    expect([...result.accepted].sort()).toEqual(["high", "low", "max", "medium", "xhigh"]);
+    expect(result.timedOut).toEqual(["none"]);
+    expect(result.endpointIdentity).toEqual({ api: "openai-completions", baseUrl: "http://localhost:1234/v1" });
+  });
+
+  it("keeps accepted values when one value fails with a server error, recording it as failed", async () => {
+    const fetcher = async (_url: string, init?: RequestInit): Promise<Response> => {
+      const body = JSON.parse(String(init?.body)) as { reasoning_effort?: string };
+      if (body.reasoning_effort === "max") return jsonResponse({ error: "boom" }, 500);
+      return jsonResponse({ ok: true });
+    };
+    const result = await probeReasoningEfforts({ profile: profile(), modelId: "glm-5.3", fetcher, values: ["low", "max"] });
+    expect(result.error).toBeUndefined();
+    expect(result.accepted).toEqual(["low"]);
+    expect(result.failed).toEqual(["max"]);
+  });
+
   it("aborts with a fatal error when every value times out with no signal at all", async () => {
     const fetcher = async (): Promise<Response> => {
       throw new DOMException("The operation was aborted due to timeout", "TimeoutError");

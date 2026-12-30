@@ -374,6 +374,8 @@ export interface ReasoningProbeResult {
   learnedFrom?: "probe" | "error-message";
   /** Values whose outcome is unknown (timed out) — neither accepted nor rejected. */
   timedOut?: string[];
+  /** Values whose probe request failed (network error, abort without a timeout name, or a non-400 status) while other values still answered. */
+  failed?: string[];
   /**
    * Identity of the endpoint the evidence was captured from. Evidence whose
    * identity no longer matches the profile's resolved baseUrl + api is stale

@@ -319,6 +319,26 @@ describe("v0.3.0 policy: per-model evidence, responses coverage, null precedence
       off: "low", minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "high", max: "high",
     });
   });
+
+  it("uses partial evidence when one effort timed out — accepted values still map max to max", () => {
+    const model = builtInModel("glm-5.3");
+    const probe: ReasoningProbeResult = {
+      probedAt: new Date().toISOString(),
+      modelId: "glm-5.3",
+      accepted: ["minimal", "low", "medium", "high", "xhigh", "max"],
+      rejected: [],
+      timedOut: ["none"],
+      endpointIdentity: { api: "openai-completions", baseUrl: "http://localhost:1234/v1" },
+    };
+    const result = generateModelsConfig(
+      config,
+      cache({ "endpoint-1": cachedProfile({ "glm-5.3": cachedModel("glm-5.3", model) }, { "glm-5.3": probe }) }),
+      runtime([model]),
+    );
+    const map = firstModel(result).thinkingLevelMap;
+    expect(map?.max).toBe("max");
+    expect(map?.xhigh).toBe("xhigh");
+  });
 });
 
 const HYPERQWEN_LIKE = "Unexpected reasoning effort minimal. Supported types are xhigh (default), medium, and low.";

@@ -326,6 +326,10 @@ const PROBE_REASONING_DETAIL_CHARS = 300;
  *   accepted when the server showed any fast signal; that inference was
  *   unsound and is gone.) A probe where every value timed out with zero
  *   signals is fatal — the endpoint hung.
+ * - failed: unknown. The request itself failed (network error, abort, non-400
+ *   status) while other values answered. A single failure makes that value
+ *   unknown; it does not invalidate the values that did answer. Only a probe
+ *   with no accepted and no rejected values is recorded as a fatal `error`.
  *
  * The probe is deliberately tiny (max_tokens 1 / max_output_tokens 16) —
  * enough for the server's request validation to run, which is where
@@ -349,11 +353,10 @@ export async function probeReasoningEfforts(input: {
   const rejected: ReasoningProbeResult["rejected"] = [];
   const advertised = new Set<string>();
   const timedOut: string[] = [];
-  let fatal: string | undefined;
-  let sawFastSignal = false;
+  const failed: string[] = [];
+  let firstFailure: string | undefined;
   await Promise.all(
     values.map(async (value) => {
-      if (fatal) return;
       let response: Response;
       try {
         response = await fetcher(url, {
@@ -376,10 +379,10 @@ export async function probeReasoningEfforts(input: {
           timedOut.push(value);
           return;
         }
-        fatal = `request failed for ${value}: ${error instanceof Error ? error.message : String(error)}`;
+        failed.push(value);
+        firstFailure ??= `request failed for ${value}: ${error instanceof Error ? error.message : String(error)}`;
         return;
       }
-      sawFastSignal = true;
       if (response.ok) {
         accepted.push(value);
         return;
@@ -393,12 +396,12 @@ export async function probeReasoningEfforts(input: {
         }
         rejected.push({ value, status: response.status, detail: text.slice(0, PROBE_REASONING_DETAIL_CHARS), effortRelated });
       } else {
-        fatal = `HTTP ${response.status} for ${value}${text ? `: ${text.slice(0, 200)}` : ""}`;
+        failed.push(value);
+        firstFailure ??= `HTTP ${response.status} for ${value}${text ? `: ${text.slice(0, 200)}` : ""}`;
       }
     }),
   );
   const probedAt = (input.now ?? (() => new Date()))().toISOString();
-  if (fatal) return { probedAt, modelId: input.modelId, accepted, rejected, error: fatal };
   const result: ReasoningProbeResult = {
     probedAt,
     modelId: input.modelId,
@@ -406,21 +409,34 @@ export async function probeReasoningEfforts(input: {
     rejected,
     endpointIdentity: { api: input.profile.api, baseUrl: await resolveProfileBaseUrl(input.profile) },
     ...(timedOut.length > 0 ? { timedOut } : {}),
+    ...(failed.length > 0 ? { failed } : {}),
     ...(advertised.size > 0 ? { advertised: orderEfforts([...advertised]), learnedFrom: accepted.length > 0 ? ("probe" as const) : ("error-message" as const) } : {}),
   };
-  if (timedOut.length > 0 && !sawFastSignal && timedOut.length === values.length) {
-    return { ...result, error: `all probe requests timed out after ${timeoutMs}ms — endpoint slow or unresponsive` };
+  // A single failed or timed-out value makes that value unknown — it must not
+  // poison the values that did answer. Only a probe that got no answer at all
+  // (accepted + rejected empty) is fatal.
+  if (accepted.length === 0 && rejected.length === 0) {
+    const allTimedOut = timedOut.length === values.length;
+    return {
+      ...result,
+      error: allTimedOut
+        ? `all probe requests timed out after ${timeoutMs}ms — endpoint slow or unresponsive`
+        : (firstFailure ?? `no probe value produced a response (${timedOut.length} timed out after ${timeoutMs}ms)`),
+    };
   }
   return result;
 }
 
 function isProbeTimeout(error: unknown): boolean {
-  if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+  if (error instanceof Error) {
     const cause = error.cause;
     if (cause instanceof Error && cause.name === "TimeoutError") return true;
-    if (!cause && error.name === "TimeoutError") return true;
+    // AbortSignal.timeout and queue fetchers surface aborts as AbortError —
+    // sometimes with the plain "operation was aborted" message instead of
+    // naming a timeout.
+    if (error.name === "TimeoutError" || error.name === "AbortError") return true;
   }
-  return /timed out|aborted due to timeout|timeout/i.test(error instanceof Error ? error.message : String(error));
+  return /timed out|aborted|timeout/i.test(error instanceof Error ? error.message : String(error));
 }
 
 async function probeHeaders(profile: EndpointProfile): Promise<Record<string, string>> {
