@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.10.11](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.10...bpx-endpoints-v0.10.11) (2026-12-30)
+
+
+### Bug Fixes
+
+* keep partial reasoning probe evidence when one value fails ([2592588](https://github.com/gabelul/bpx-mono/commit/25925889bc3686195df4f129f1061745d2d89928))
+* retry in-stream capacity busy errors on queued profiles ([aad2e9d](https://github.com/gabelul/bpx-mono/commit/aad2e9d5340809897f25e00f7d611754f21ea425))
+* retry model-at-capacity concurrency errors ([c42be37](https://github.com/gabelul/bpx-mono/commit/c42be377f96807c96da0027ef0ed87f81da4ee05))
+* retry transient 429 rate limits on unqueued endpoints ([b20c08f](https://github.com/gabelul/bpx-mono/commit/b20c08f06a5df21e69b11fa0c9a9a20265f2d929))
+
 ## [0.10.10](https://github.com/gabelul/bpx-mono/compare/bpx-endpoints-v0.10.9...bpx-endpoints-v0.10.10) (2026-12-29)
 
 
