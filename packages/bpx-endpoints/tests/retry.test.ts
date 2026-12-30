@@ -127,6 +127,12 @@ describe("provider failure classification", () => {
 		expect(isRetryableProviderFailure("Every agent on your plan is busy")).toBe(true);
 	});
 
+	it("recognizes a model-at-capacity message as same-provider retryable and fallback-eligible", () => {
+		const message = "The model is temporarily at capacity. Retry after the Retry-After interval with backoff.";
+		expect(isRetryableProviderFailure(message)).toBe(true);
+		expect(isTransientProviderFailure(message)).toBe(true);
+	});
+
 	it("rejects unrelated retry-shortly, plan-upgrade and permanent mixed errors", () => {
 		const notRetryable = [
 			"Extra agent slots are available on a bigger plan",

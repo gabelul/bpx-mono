@@ -293,6 +293,25 @@ describe("queued provider streamSimple integration", () => {
 		expect(upstream.stats.totalRequests).toBe(2);
 	}, 20_000);
 
+	it("retries an in-stream model-at-capacity frame on a queued profile", async () => {
+		const capacity = "The model is temporarily at capacity. Retry after the Retry-After interval with backoff.";
+		let calls = 0;
+		const upstream = await startMockUpstream({
+			handler: async (ctx) => {
+				calls += 1;
+				if (calls === 1) await ctx.streamChunks([sseErrorFrame(capacity)], 0, { "content-type": "text/event-stream" });
+				else await ctx.streamChunks(openAiSseChunks(), 0, { "content-type": "text/event-stream" });
+			},
+		});
+		mocks.push(upstream);
+		const agentDir = tempDir();
+		const streamSimple = await attachQueued({ profileId: "openscale-sse-capacity", upstream, agentDir, maxRetries: 1, retryDelayMs: 20 });
+		const result = await collectQueuedStream(streamSimple, upstream.baseUrl);
+		expect(result.error).toBeUndefined();
+		expect(result.text).toBe("Hello world");
+		expect(upstream.stats.totalRequests).toBe(2);
+	}, 20_000);
+
 	it("exhausts the queue retry budget on repeated in-stream busy frames and surfaces the busy error", async () => {
 		const upstream = await startMockUpstream({
 			handler: async (ctx) => {

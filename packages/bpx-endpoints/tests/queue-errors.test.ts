@@ -16,6 +16,15 @@ describe("429 classification", () => {
 		expect(result.retryable).toBe(true);
 	});
 
+	it("recognizes model-at-capacity wording as retryable concurrency busy", () => {
+		expect(classifyRateLimit("The model is temporarily at capacity. Retry after the Retry-After interval with backoff.")).toMatchObject({
+			kind: "concurrency_busy",
+			retryable: true,
+		});
+		expect(classifyRateLimit("Deployment is over capacity, retry shortly")).toMatchObject({ kind: "concurrency_busy", retryable: true });
+		expect(classifyRateLimit("Monthly quota reached. The model is temporarily at capacity.")).toMatchObject({ kind: "quota", retryable: false });
+	});
+
 	it("does not treat standalone retry-shortly or plan-upgrade wording as concurrency busy", () => {
 		expect(classifyRateLimit("429 Rate limit exceeded. Retry shortly.")).toMatchObject({ kind: "rate_limit", retryable: true });
 		expect(classifyRateLimit("Extra agent slots are available on a bigger plan")).toMatchObject({ kind: "unknown", retryable: false });

@@ -645,7 +645,9 @@ var CONCURRENCY_PATTERNS = [
   /another\s+request\s+is\s+(?:already\s+)?(?:using|active|running)/i,
   /stream\s+limit\s+reached/i,
   /\bevery\s+agent\b.{0,100}\bis\s+busy\b/i,
-  /\ball\s+agent\s+slots?\s+(?:are\s+)?(?:busy|occupied|in\s+use)\b/i
+  /\ball\s+agent\s+slots?\s+(?:are\s+)?(?:busy|occupied|in\s+use)\b/i,
+  /\b(?:model|server|service|provider|endpoint|deployment|upstream)\b.{0,40}\b(?:at|over)\s+capacity\b/i,
+  /\btemporarily\s+(?:at|over)\s+capacity\b/i
 ];
 var QUOTA_PATTERNS = [
   /quota/i,
