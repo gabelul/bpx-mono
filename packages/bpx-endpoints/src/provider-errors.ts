@@ -37,8 +37,10 @@ export function isRetryableProviderFailure(message: string, signal?: AbortSignal
 	// OpenScale's "Every agent your Lite plan runs at once is busy") recover
 	// after a short backoff, so retry them on the same endpoint.
 	if (classification.kind === "concurrency_busy") return true;
-	// Other 429 handling belongs to the scheduler (Retry-After) or Pi's agent policy.
-	if (/\b429\b/.test(message)) return false;
+	// Transient 429 rate limits (requests or tokens per minute) retry on the same
+	// endpoint under the profile's retry budget; quota, billing, auth and unknown
+	// 429s still pass through to the scheduler or Pi's agent policy.
+	if (/\b429\b/.test(message)) return classification.retryable;
 	if (classification.kind !== "unknown") return false;
 	return isTimeoutMessage(message) || CONNECTION_PATTERN.test(message) || SERVER_TRANSIENT_PATTERN.test(message);
 }

@@ -94,7 +94,7 @@ describe("provider failure classification", () => {
 		expect(isRetryableProviderFailure("503 service unavailable")).toBe(true);
 	});
 
-	it("does not treat cancellation, permanent failures or 429 rate limits as same-provider retryable", () => {
+	it("does not treat cancellation or permanent failures as same-provider retryable, but retries transient 429 rate limits", () => {
 		expect(isCancellationMessage("The operation was aborted")).toBe(true);
 		expect(isCancellationMessage("Request timed out.: The operation was aborted. (20)")).toBe(false);
 		expect(isRetryableProviderFailure("The operation was aborted")).toBe(false);
@@ -109,6 +109,14 @@ describe("provider failure classification", () => {
 		expect(isRetryableProviderFailure("401 connection error")).toBe(false);
 		expect(isRetryableProviderFailure("400 connection error")).toBe(false);
 		expect(isRetryableProviderFailure("413 request timed out")).toBe(false);
+		expect(isRetryableProviderFailure("429 Rate limit exceeded. Retry shortly.")).toBe(true);
+		expect(isRetryableProviderFailure("429 Tokens per minute exceeded. Retry shortly.")).toBe(true);
+		expect(
+			isRetryableProviderFailure(
+				'429: {"message":"Too many requests. Please try again later.","type":"bad_response_status_code","param":"","code":"bad_response_status_code"}',
+			),
+		).toBe(true);
+		expect(isRetryableProviderFailure("429 {\"error\":{\"message\":\"Monthly quota exceeded\",\"code\":\"insufficient_quota\"}}")).toBe(false);
 	});
 
 	it("recognizes OpenScale's agent-slot busy message as same-provider retryable and fallback-eligible", () => {
@@ -121,8 +129,6 @@ describe("provider failure classification", () => {
 
 	it("rejects unrelated retry-shortly, plan-upgrade and permanent mixed errors", () => {
 		const notRetryable = [
-			"429 Rate limit exceeded. Retry shortly.",
-			"429 Tokens per minute exceeded. Retry shortly.",
 			"Extra agent slots are available on a bigger plan",
 			"Monthly quota reached. Every agent is busy.",
 			"403 stream is busy",
@@ -180,6 +186,16 @@ describe("same-provider retry wrapper", () => {
 	it("retries a timed-out provider error whose text says operation was aborted", async () => {
 		const { stream, calls } = failingThenSuccess("Request timed out.: The operation was aborted. (20)");
 		const wrapped = createRetryingStreamSimple({ stream, maxRetries: 1, baseDelayMs: 0, sleep: async () => undefined });
+		const events = await collect(wrapped(modelFor("p", "m"), context) as never);
+		expect(calls()).toBe(2);
+		expect(events.at(-1)?.type).toBe("done");
+	});
+
+	it("retries a transient 429 rate-limit response under the same-provider budget", async () => {
+		const { stream, calls } = failingThenSuccess(
+			'429: {"message":"Too many requests. Please try again later.","type":"bad_response_status_code","param":"","code":"bad_response_status_code"}',
+		);
+		const wrapped = createRetryingStreamSimple({ stream, maxRetries: 2, baseDelayMs: 0, sleep: async () => undefined });
 		const events = await collect(wrapped(modelFor("p", "m"), context) as never);
 		expect(calls()).toBe(2);
 		expect(events.at(-1)?.type).toBe("done");
