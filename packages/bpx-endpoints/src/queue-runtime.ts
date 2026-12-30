@@ -25,11 +25,10 @@ import {
 	openAIResponsesApi,
 } from "@earendil-works/pi-ai/compat";
 import { effectiveEndpointQueueConfig, isQueueTransportSupported, queuePolicyFromConfig, queueTransportDiagnostic, queueTransportMode, resolveEndpointQueueConfig } from "./queue-config.js";
-import { isCancellationMessage } from "./provider-errors.js";
+import { isRetryableInStreamProviderError } from "./provider-errors.js";
 import { profileRequestLimitBytes } from "./request-limits.js";
 import { resolveApiKey, resolveProfileBaseUrl } from "./refresh.js";
 import { createRetryingStreamSimple } from "./retry.js";
-import { classifyRateLimit } from "./scheduler/errors.js";
 import { runWithQueuedFetch } from "./queue-fetch-scope.js";
 import { LeaseError, SchedulerRuntime, makeRouteId, type ClientMetadata, type ClientRouteSpec, type LeaseConnection } from "./scheduler/client.js";
 import { CoordinatorRuntime } from "./coordinator/client.js";
@@ -431,15 +430,11 @@ function isEventStreamResponse(response: Response): boolean {
 }
 
 /**
- * Busy errors delivered inside a 200 SSE stream never reach the daemon proxy,
- * which only inspects HTTP statuses. Only concurrency/capacity wording is
- * retried here: the scheduler already owns HTTP 429 and connection retries.
+ * Errors delivered inside a 200 SSE stream never reach the daemon proxy, which
+ * only inspects HTTP statuses. Only capacity/concurrency wording and
+ * interrupted-stream wording are retried here: the scheduler already owns HTTP
+ * 429 and connection retries.
  */
-function isRetryableInStreamBusyError(message: string, signal?: AbortSignal): boolean {
-	if (signal?.aborted || isCancellationMessage(message)) return false;
-	return classifyRateLimit(message).kind === "concurrency_busy";
-}
-
 /** Build the provider streamSimple hook that injects the scheduler fetch. */
 export function createQueuedStreamSimple(
 	runtime: QueueRuntimeLike,
@@ -493,7 +488,7 @@ export function createQueuedStreamSimple(
 			label: `queue:${concurrencyGroup}`,
 			maxRetries,
 			baseDelayMs: retryPolicy?.retryDelayMs ?? 5_000,
-			isRetryable: (message, signal) => attemptSawEventStream && isRetryableInStreamBusyError(message, signal),
+			isRetryable: (message, signal) => attemptSawEventStream && isRetryableInStreamProviderError(message, signal),
 		})(model, context, options) as AssistantMessageEventStream;
 	};
 }

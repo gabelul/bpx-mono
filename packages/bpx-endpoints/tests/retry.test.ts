@@ -6,7 +6,7 @@ import type { Api, Context, Model, SimpleStreamOptions } from "@earendil-works/p
 import { registerApiProvider, resetApiProviders } from "@earendil-works/pi-ai/compat";
 import { createRetryingStreamSimple } from "../src/retry.js";
 import { normalizeRetryConfig, resolveEndpointRetryConfig } from "../src/retry-config.js";
-import { isRetryableProviderFailure, isTransientProviderFailure, isCancellationMessage } from "../src/provider-errors.js";
+import { isRetryableProviderFailure, isTransientProviderFailure, isCancellationMessage, isRetryableInStreamProviderError } from "../src/provider-errors.js";
 import { registerProviderStreamSimple, resetProviderStreamDispatchForTests, unregisterProviderStreamSimple } from "../src/provider-stream-dispatch.js";
 import { parseManagedConfig } from "../src/config.js";
 import { endpointDraftFromProfile, profileFromEndpointDraft } from "../src/endpoint-manager.js";
@@ -131,6 +131,14 @@ describe("provider failure classification", () => {
 		const message = "The model is temporarily at capacity. Retry after the Retry-After interval with backoff.";
 		expect(isRetryableProviderFailure(message)).toBe(true);
 		expect(isTransientProviderFailure(message)).toBe(true);
+	});
+
+	it("recognizes an interrupted response message as same-provider retryable and fallback-eligible", () => {
+		const message = "Sorry, the response was interrupted. Please retry.";
+		expect(isRetryableProviderFailure(message)).toBe(true);
+		expect(isTransientProviderFailure(message)).toBe(true);
+		expect(isRetryableInStreamProviderError(message)).toBe(true);
+		expect(isRetryableInStreamProviderError("Monthly quota reached. The response was interrupted.")).toBe(false);
 	});
 
 	it("rejects unrelated retry-shortly, plan-upgrade and permanent mixed errors", () => {
